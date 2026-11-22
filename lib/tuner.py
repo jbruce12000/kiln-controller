@@ -227,6 +227,11 @@ class Tuner:
                     self.oven.target = 0
                 self.oven.state = "IDLE"
                 self.oven.heat = 0
+            elif self.oven.state == "IDLE":
+                # Stop already returned the oven to idle, but this loop's last
+                # pass may have set oven.heat after that. clear it so the page
+                # does not show the heater on for an idle kiln
+                self.oven.heat = 0
 
     def _record(self, target_temp_c):
         """Heat to target, then cool back to target, recording temperature

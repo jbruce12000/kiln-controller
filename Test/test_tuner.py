@@ -97,6 +97,41 @@ def test_stop_during_record_returns_to_idle(monkeypatch):
     assert oven.state == "IDLE"
 
 
+def test_stop_from_the_main_button_clears_the_heat_display(monkeypatch):
+    """the main Stop button (abort_run) puts the oven back to IDLE while the
+    tuner's last loop pass has just set oven.heat; the tuner must not leave
+    that stale heat value behind, or the page shows the heater on"""
+    tuner, oven = make_tuner()
+    oven.time_step = 2
+
+    def fake_record(target):
+        oven.heat = oven.time_step  # the loop's last pass before it noticed
+        oven.state = "IDLE"  # what abort_run did
+
+    monkeypatch.setattr(tuner, "_record", fake_record)
+
+    tuner.start(100.0)
+
+    assert oven.state == "IDLE"
+    assert oven.heat == 0
+
+
+def test_a_new_runs_heat_value_is_left_alone(monkeypatch):
+    """if a run has since started, oven.heat belongs to that run"""
+    tuner, oven = make_tuner()
+
+    def fake_record(target):
+        oven.state = "RUNNING"  # a run took over from the tune
+        oven.heat = 0.4
+
+    monkeypatch.setattr(tuner, "_record", fake_record)
+
+    tuner.start(100.0)
+
+    assert oven.state == "RUNNING"
+    assert oven.heat == 0.4
+
+
 def test_start_rejected_when_oven_busy():
     tuner, oven = make_tuner(oven_state="RUNNING")
 
