@@ -1079,7 +1079,8 @@ function loadRemoteProfiles(force) {
 function escHtml(s) {
     return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 function remoteFilterMatches(p, query) {
@@ -1123,10 +1124,10 @@ function renderRemoteProfiles() {
             + (tags ? '<div class="profile-tags">' + tags + '</div>' : '')
             + '</div>'
             + '<div class="btn-group">'
-            + '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="previewRemoteProfile(\'' + p.path + '\')"><i class="bi bi-graph-up"></i> Preview</button>'
+            + '<button type="button" class="btn btn-outline-secondary btn-sm" data-action="preview" data-path="' + escHtml(p.path) + '" onclick="remoteProfileClick(this)"><i class="bi bi-graph-up"></i> Preview</button>'
             + (p.installed
-                ? '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="importRemoteProfile(\'' + p.path + '\')"><i class="bi bi-arrow-repeat"></i> Re-install</button>'
-                : '<button type="button" class="btn btn-success btn-sm" onclick="importRemoteProfile(\'' + p.path + '\')"><i class="bi bi-download"></i> Install</button>')
+                ? '<button type="button" class="btn btn-outline-secondary btn-sm" data-action="import" data-path="' + escHtml(p.path) + '" onclick="remoteProfileClick(this)"><i class="bi bi-arrow-repeat"></i> Re-install</button>'
+                : '<button type="button" class="btn btn-success btn-sm" data-action="import" data-path="' + escHtml(p.path) + '" onclick="remoteProfileClick(this)"><i class="bi bi-download"></i> Install</button>')
             + '</div>'
             + '</div>';
     }
@@ -1136,12 +1137,20 @@ function renderRemoteProfiles() {
     list.innerHTML = html;
 }
 
+// the row buttons carry their path in a data attribute, so remote data is
+// never interpolated into inline JavaScript
+function remoteProfileClick(btn) {
+    var path = btn.dataset.path;
+    if (btn.dataset.action === 'preview') { previewRemoteProfile(path); }
+    else if (btn.dataset.action === 'import') { importRemoteProfile(path); }
+}
+
 function populateShareCategories(categories) {
     var sel = $('form_share_category');
     if (!sel || !categories || categories.length === 0) { return; }
     var html = '';
     for (var i = 0; i < categories.length; i++) {
-        html += '<option value="' + categories[i] + '">' + categories[i] + '</option>';
+        html += '<option value="' + escHtml(categories[i]) + '">' + escHtml(categories[i]) + '</option>';
     }
     sel.innerHTML = html;
 }

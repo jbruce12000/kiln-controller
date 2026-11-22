@@ -1162,6 +1162,84 @@ def test_render_remote_profiles_shows_tags(js):
     assert "text-bg-light" in html
 
 
+HOSTILE_PATH = "a');alert(1);('"
+HOSTILE_CATEGORY = "</option><img src=x onerror=alert(1)>"
+
+
+def test_escape_html_escapes_quotes(js):
+    assert js.eval("""escHtml("a'b\\"c<d>&")""") == "a&#39;b&quot;c&lt;d&gt;&amp;"
+
+
+def test_render_remote_profiles_keeps_hostile_values_out_of_inline_js(js):
+    js.eval(
+        "remote_profiles = ["
+        "  { name: %s, category: %s, path: %s, tags: [%s], installed: false },"
+        "  { name: %s, category: %s, path: %s, tags: [], installed: true }"
+        "];"
+        % (
+            json.dumps(HOSTILE_PATH),
+            json.dumps(HOSTILE_CATEGORY),
+            json.dumps(HOSTILE_PATH),
+            json.dumps(HOSTILE_CATEGORY),
+            json.dumps(HOSTILE_PATH),
+            json.dumps("x"),
+            json.dumps(HOSTILE_PATH),
+        )
+    )
+    js.eval(
+        "var els = {"
+        '  remote_profiles_list: { innerHTML: "" },'
+        '  remote_filter_input: { value: "" } };'
+    )
+    js.eval("function $(id) { return els[id] || null; }")
+    js.eval("renderRemoteProfiles();")
+    html = js.eval("els.remote_profiles_list.innerHTML")
+    # no raw markup or quote from the data survives
+    assert "<img" not in html
+    assert "</option>" not in html
+    assert HOSTILE_PATH not in html
+    assert "');alert(1)" not in html
+    # every inline handler is a fixed string with no data in it
+    handlers = re.findall(r'\bon\w+="([^"]*)"', html)
+    assert len(handlers) == 4  # preview and install on two rows
+    assert set(handlers) == {"remoteProfileClick(this)"}
+    # the path travels in an escaped data attribute instead
+    assert 'data-path="a&#39;);alert(1);(&#39;"' in html
+
+
+def test_remote_profile_click_dispatches_from_data_attributes(js):
+    src = open(JS_PATH).read()
+    js.eval(extract_function(src, "remoteProfileClick"))
+    js.eval("var calls = [];")
+    js.eval("previewRemoteProfile = function(p) { calls.push(['preview', p]); };")
+    js.eval("importRemoteProfile = function(p) { calls.push(['import', p]); };")
+    js.eval(
+        "remoteProfileClick({ dataset: { action: 'preview', path: %s } });"
+        "remoteProfileClick({ dataset: { action: 'import', path: 'glass/x.json' } });"
+        "remoteProfileClick({ dataset: { action: 'other', path: 'glass/x.json' } });"
+        % json.dumps(HOSTILE_PATH)
+    )
+    assert json.loads(js.eval("JSON.stringify(calls)")) == [
+        ["preview", HOSTILE_PATH],
+        ["import", "glass/x.json"],
+    ]
+
+
+def test_populate_share_categories_escapes_options(js):
+    js.eval('var cat_sel = { innerHTML: "" };')
+    js.eval("function $(id) { return id === 'form_share_category' ? cat_sel : null; }")
+    js.eval(
+        "populateShareCategories(['pottery', %s, %s]);"
+        % (json.dumps(HOSTILE_CATEGORY), json.dumps('"><script>x</script>'))
+    )
+    html = js.eval("cat_sel.innerHTML")
+    assert "<img" not in html
+    assert "<script" not in html
+    assert html.count("<option") == 3
+    assert html.count("</option>") == 3
+    assert "&lt;/option&gt;&lt;img" in html
+
+
 def test_delete_profile_reloads_remote_installed_state():
     src = open(JS_PATH).read()
     body = extract_function(src, "deleteProfile")
@@ -1577,7 +1655,8 @@ def test_remote_rows_have_preview_button(js):
     js.eval("function $(id) { return els[id] || null; }")
     js.eval("renderRemoteProfiles();")
     html = js.eval("els.remote_profiles_list.innerHTML")
-    assert "previewRemoteProfile('pottery/cone-05.json')" in html
+    assert 'data-action="preview" data-path="pottery/cone-05.json"' in html
+    assert 'onclick="remoteProfileClick(this)"' in html
 
 
 def test_saved_rows_have_preview_button():
