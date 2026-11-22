@@ -2814,6 +2814,10 @@ function init()
         if (heatRateUnits) {
             heatRateUnits.innerHTML = '&deg;' + temp_scale_display + '/hr';
         }
+        var tunerTempUnit = $('tuner-temp-unit');
+        if (tunerTempUnit) {
+            tunerTempUnit.innerHTML = temp_scale_display;
+        }
 
         simulate = x.simulate;
         toggleSimBadge(simulate);
