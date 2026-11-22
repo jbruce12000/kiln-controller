@@ -32,20 +32,45 @@ class Scheduler(object):
         self.load()
 
     def load(self):
-        """read scheduled runs from disk"""
+        """read scheduled runs from disk. a file that is not a list of
+        schedules is kept as <state_file>.corrupt (so the next save does
+        not overwrite it) and the scheduler starts empty."""
         try:
             with open(self.state_file) as infile:
-                self.schedules = json.load(infile)
-        except (IOError, ValueError):
+                schedules = json.load(infile)
+            if not isinstance(schedules, list):
+                raise ValueError("expected a list of schedules")
+            self.schedules = schedules
+        except FileNotFoundError:
             self.schedules = []
+        except ValueError as e:
+            self.schedules = []
+            corrupt = self.state_file + ".corrupt"
+            log.error(
+                "SCHEDULES LOST: %s is not valid (%s), every pending scheduled run is "
+                "gone. the file is kept as %s" % (self.state_file, e, corrupt)
+            )
+            try:
+                os.replace(self.state_file, corrupt)
+            except OSError as e2:
+                log.error("could not keep the corrupt file as %s: %s" % (corrupt, e2))
+        except IOError as e:
+            self.schedules = []
+            log.error("could not read %s, starting with no schedules: %s" % (self.state_file, e))
 
     def save(self):
-        """write scheduled runs to disk so they survive a reboot"""
+        """write scheduled runs to disk so they survive a reboot. the file
+        is replaced atomically so a crash or power cut mid-write cannot
+        leave a torn file that loses every pending schedule."""
         dirname = os.path.dirname(self.state_file)
         if dirname and not os.path.isdir(dirname):
             os.makedirs(dirname)
-        with open(self.state_file, "w") as outfile:
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w") as outfile:
             json.dump(self.schedules, outfile, indent=4, ensure_ascii=False)
+            outfile.flush()
+            os.fsync(outfile.fileno())
+        os.replace(tmp, self.state_file)
 
     def add(self, profile, start_time, startat=0, chain_after=None):
         """schedule a firing of the given profile at start_time
@@ -166,7 +191,8 @@ class Scheduler(object):
         returns True if the run started, False if it could not (oven busy,
         anchor firing not finished, profile missing, etc). a plain run
         that cannot fire is marked skipped; a chained run waits and is
-        retried on the next poll."""
+        retried on the next poll. a callback that returns a string gives
+        up on the run for good, chained or not: the string is the reason."""
         started = False
         if self.fire_callback:
             try:
@@ -175,7 +201,9 @@ class Scheduler(object):
                 log.error("error firing schedule %s: %s" % (entry["id"], e))
         else:
             log.error("no fire_callback set, not firing schedule %s" % entry["id"])
-        if started:
+        if isinstance(started, str):
+            self.skip(entry, started)
+        elif started:
             self.mark_fired(entry, fired=True, status="fired")
         elif entry.get("chain_after"):
             self.mark_waiting(entry)

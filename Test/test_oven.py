@@ -11,6 +11,7 @@ import pytest
 from lib.oven import (
     DupFilter,
     Duplogger,
+    END_COMPLETED,
     Max31855_Error,
     Max31856_Error,
     Oven,
@@ -394,6 +395,35 @@ def test_get_state():
         "temp_errors",
     ):
         assert key in state
+
+
+def test_abort_run_records_why_each_run_ended(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason="too many thermocouple errors")
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    assert oven.end_reasons == {1: "too many thermocouple errors", 2: END_COMPLETED}
+
+
+def test_abort_run_while_idle_does_not_overwrite_the_end_reason(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    oven.abort_run()  # a stop pressed while idle
+    assert oven.end_reasons == {1: END_COMPLETED}
+
+
+def test_end_reasons_keep_only_recent_runs(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    for _ in range(30):
+        oven.run_profile(get_profile(), startat=0, allow_seek=False)
+        oven.abort_run(reason=END_COMPLETED)
+    assert len(oven.end_reasons) == 20
+    assert 30 in oven.end_reasons and 1 not in oven.end_reasons
 
 
 def test_get_state_reports_duty_cycle_read_errors():

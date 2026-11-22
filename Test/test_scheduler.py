@@ -1,3 +1,4 @@
+import os
 import time
 
 import pytest
@@ -44,6 +45,66 @@ def test_load_bad_json_gives_empty_list(tmp_path):
     path.write_text("not json")
     s = Scheduler(state_file=str(path))
     assert s.list() == []
+
+
+def test_load_bad_json_keeps_the_corrupt_file(tmp_path):
+    path = tmp_path / "schedules.json"
+    path.write_text("{not json")
+    s = Scheduler(state_file=str(path))
+    assert s.list() == []
+    corrupt = tmp_path / "schedules.json.corrupt"
+    assert corrupt.read_text() == "{not json"
+    assert not path.exists()
+    # the next save must not destroy the evidence
+    s.add("a", time.time() + 3600)
+    assert corrupt.read_text() == "{not json"
+
+
+def test_load_wrong_shape_is_treated_as_corrupt(tmp_path):
+    path = tmp_path / "schedules.json"
+    path.write_text('{"id": "abc"}')
+    s = Scheduler(state_file=str(path))
+    assert s.list() == []
+    assert (tmp_path / "schedules.json.corrupt").exists()
+
+
+def test_load_missing_file_leaves_no_corrupt_file(tmp_path):
+    Scheduler(state_file=str(tmp_path / "schedules.json"))
+    assert not (tmp_path / "schedules.json.corrupt").exists()
+
+
+def test_save_is_atomic(tmp_path, monkeypatch):
+    """a failed write must leave the previous file intact, not a torn one"""
+    import lib.scheduler as sched_mod
+
+    path = tmp_path / "schedules.json"
+    s = Scheduler(state_file=str(path))
+    s.add("a", time.time() + 3600)
+    before = path.read_text()
+
+    def torn_dump(obj, f, **kwargs):
+        f.write("[{")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sched_mod.json, "dump", torn_dump)
+    with pytest.raises(OSError):
+        s.save()
+    assert path.read_text() == before
+    assert [e["profile"] for e in Scheduler(state_file=str(path)).list()] == ["a"]
+
+
+def test_save_syncs_then_replaces(tmp_path, monkeypatch):
+    import lib.scheduler as sched_mod
+
+    calls = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(sched_mod.os, "fsync", lambda fd: calls.append("fsync") or real_fsync(fd))
+    monkeypatch.setattr(
+        sched_mod.os, "replace", lambda a, b: calls.append("replace") or real_replace(a, b)
+    )
+    s = Scheduler(state_file=str(tmp_path / "schedules.json"))
+    s.add("a", time.time() + 3600)
+    assert calls == ["fsync", "replace"]
 
 
 def test_cancel(scheduler):
@@ -220,6 +281,21 @@ def test_pending_never_fires_a_non_finite_start_time(scheduler, max_late, bad_ti
 ########################################################################
 # chaining a firing after another
 ########################################################################
+
+
+def test_fire_skips_chained_entry_when_callback_returns_a_reason(scheduler):
+    alerts = []
+    scheduler.alert_emit = lambda alert_id, context=None: alerts.append((alert_id, context))
+
+    scheduler.fire_callback = lambda entry: "the run it follows was aborted"
+    entry = scheduler.add("b", time.time() + 3600, chain_after="run:7")
+    scheduler.fire(entry)
+    runs = scheduler.list()
+    assert runs[0]["fired"] is True
+    assert runs[0]["status"] == "skipped"
+    assert scheduler.pending() == []
+    assert alerts[0][0] == "scheduled_run_missed"
+    assert alerts[0][1]["reason"] == "the run it follows was aborted"
 
 
 def test_add_chained_entry_stores_chain_after(scheduler):

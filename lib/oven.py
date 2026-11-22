@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 # operation; anything else is an abort worth a run_aborted alert.
 END_COMPLETED = "completed"
 END_STOPPED = "stopped"
+# how many recent runs Oven.end_reasons remembers
+MAX_END_REASONS = 20
 
 
 class DupFilter(object):
@@ -491,6 +493,10 @@ class Oven(threading.Thread):
         # can stretch a firing past its nominal profile duration).
         self.run_sequence = 0
         self.ended_run_sequence = 0
+        # why each recent firing ended (run_sequence -> reason), so a firing
+        # chained after one only starts if that one completed. only the
+        # last MAX_END_REASONS are kept.
+        self.end_reasons = {}
         self.idle_since = time.time()
 
     def shutdown(self):
@@ -604,6 +610,11 @@ class Oven(threading.Thread):
             "reason": reason,
         }
         was_active = self.state in ("RUNNING", "PAUSED")
+        if was_active:
+            # only a firing that was really running has an end reason; a
+            # stop while idle must not overwrite how the last one ended
+            self.end_reasons[self.run_sequence] = reason
+            self.end_reasons = dict(list(self.end_reasons.items())[-MAX_END_REASONS:])
         self.ended_run_sequence = max(self.ended_run_sequence, self.run_sequence)
         self.idle_since = time.time()
         self.reset()

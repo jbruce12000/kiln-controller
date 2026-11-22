@@ -49,7 +49,7 @@ try:
     display_scale()
 except ValueError as e:
     sys.exit("config.py: %s" % e)
-from oven import SimulatedOven, RealOven, Profile, OvenBusyError
+from oven import SimulatedOven, RealOven, Profile, OvenBusyError, END_COMPLETED
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
 from tuner import Tuner, DEFAULT_METHOD
@@ -1565,6 +1565,8 @@ def parse_start_time(value):
         raise ValueError("start_time is required")
     if isinstance(value, (int, float)):
         epoch = float(value)
+        if not math.isfinite(epoch):
+            raise ValueError("start_time must be a finite number")
     else:
         text = str(value).strip()
         try:
@@ -1579,6 +1581,27 @@ def parse_start_time(value):
     return epoch
 
 
+def parse_startat(value, profile):
+    """
+    validate the startat (minutes into the profile) of a scheduled run.
+    must be a finite number from 0 up to the profile's duration, when the
+    duration can be worked out. returns the value (None means 0).
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("startat must be a number of minutes")
+    try:
+        longest = max(t for t, _ in profile["data"]) / 60
+    except (KeyError, TypeError, ValueError):
+        longest = None
+    if value < 0:
+        raise ValueError("startat must not be negative")
+    if longest is not None and value > longest:
+        raise ValueError("startat must be at most %g minutes, the length of the profile" % longest)
+    return value
+
+
 def api_schedule(json_body):
     """
     handle the api schedule command. schedules a kiln run of the given
@@ -1587,13 +1610,14 @@ def api_schedule(json_body):
     wanted = json_body.get("profile")
     if not wanted:
         return {"success": False, "error": "profile is required"}
-    if find_profile(wanted) is None:
+    profile = find_profile(wanted)
+    if profile is None:
         return {"success": False, "error": "profile %s not found" % wanted}
     try:
         epoch = parse_start_time(json_body.get("start_time"))
+        startat = parse_startat(json_body.get("startat"), profile)
     except ValueError as e:
         return {"success": False, "error": str(e)}
-    startat = json_body.get("startat", 0) or 0
     chain_after = json_body.get("chain_after")
     if chain_after:
         if isinstance(chain_after, str) and chain_after.startswith("sched:"):
@@ -1652,10 +1676,44 @@ def chain_anchor_ready(chain_after):
     return False
 
 
+def chain_anchor_failure(chain_after):
+    """why a chained firing must not start, or None when the firing it
+    follows completed. call it once chain_anchor_ready() is true and the
+    oven is idle. only a firing that ran to its end is followed by an
+    unattended one: after an abort, a stop or a skipped anchor schedule
+    something is wrong and someone should look at the kiln first."""
+    if chain_after.startswith("run:"):
+        sequence = int(chain_after[len("run:") :])
+        reason = oven.end_reasons.get(sequence)
+        if reason == END_COMPLETED:
+            return None
+        return "the firing it follows (run %d) did not complete (%s)" % (
+            sequence,
+            reason or "end reason unknown",
+        )
+    if chain_after.startswith("sched:"):
+        anchor = chain_after[len("sched:") :]
+        for entry in scheduler.list():
+            if entry["id"] == anchor:
+                if entry.get("status") == "skipped":
+                    return "the schedule it follows (%s) was skipped" % anchor
+        # the anchor schedule started a firing, and the oven is idle again:
+        # that firing is the one that ended last
+        reason = oven.end_reasons.get(oven.ended_run_sequence)
+        if reason == END_COMPLETED:
+            return None
+        return "the firing it follows (schedule %s) did not complete (%s)" % (
+            anchor,
+            reason or "end reason unknown",
+        )
+    return "unrecognized chain_after %s" % chain_after
+
+
 def fire_scheduled_run(entry):
     """
     callback used by the scheduler to start a scheduled kiln run.
-    returns True if the run started.
+    returns True if the run started, False if it cannot start yet, or a
+    string (the reason) if it must never start.
     """
     chain_after = entry.get("chain_after")
     if chain_after:
@@ -1665,6 +1723,9 @@ def fire_scheduled_run(entry):
             return False
         if oven.state != "IDLE":
             return False
+        failure = chain_anchor_failure(chain_after)
+        if failure:
+            return "chained firing not started: %s" % failure
         if time.time() < oven.idle_since + config.schedule_chain_buffer:
             return False
     elif oven.state != "IDLE":
