@@ -1080,6 +1080,33 @@ def test_api_list_schedules(scheduler, monkeypatch):
     assert len(resp["schedules"]) == 1
 
 
+def test_schedule_tick_rearms_after_an_exception(monkeypatch, scheduler):
+    """one exception in fire_due must not stop every later schedule"""
+    rearmed = []
+    monkeypatch.setattr(
+        controller.gevent, "spawn_later", lambda delay, fn: rearmed.append((delay, fn))
+    )
+
+    def boom():
+        raise RuntimeError("fire_due exploded")
+
+    monkeypatch.setattr(scheduler, "fire_due", boom)
+    controller.schedule_tick()
+    assert rearmed == [(config.schedule_poll_interval, controller.schedule_tick)]
+
+
+def test_schedule_tick_fires_due_runs_and_rearms(monkeypatch, scheduler):
+    rearmed = []
+    monkeypatch.setattr(
+        controller.gevent, "spawn_later", lambda delay, fn: rearmed.append((delay, fn))
+    )
+    fired = []
+    monkeypatch.setattr(scheduler, "fire_due", lambda: fired.append(True))
+    controller.schedule_tick()
+    assert fired == [True]
+    assert len(rearmed) == 1
+
+
 def test_fire_scheduled_run_idle(monkeypatch):
     calls = []
 

@@ -744,6 +744,18 @@ def test_state_file_is_old(tmp_path, monkeypatch):
     assert oven.state_file_is_old() is False
 
 
+def test_state_file_is_old_when_mtime_is_in_the_future(tmp_path, monkeypatch):
+    """a Pi with no real-time clock can boot on a time before the state
+    file was written. a negative age must not pass for a fresh file."""
+    monkeypatch.setattr(config, "automatic_restart_state_file", str(tmp_path / "state.json"))
+    oven = Oven()
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"state": "RUNNING"}))
+    ahead = datetime.datetime.now().timestamp() + 3 * 24 * 60 * 60
+    os.utime(state_file, (ahead, ahead))
+    assert oven.state_file_is_old() is True
+
+
 def test_should_i_automatic_restart(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     monkeypatch.setattr(config, "automatic_restart_state_file", str(state_file))

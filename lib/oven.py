@@ -1015,12 +1015,16 @@ class Oven(threading.Thread):
         """returns True is state files is older than 15 mins default
         False if younger
         True if state file cannot be opened or does not exist
+        True if the state file is newer than the clock (age is negative)
         """
         if os.path.isfile(config.automatic_restart_state_file):
             state_age = os.path.getmtime(config.automatic_restart_state_file)
             now = time.time()
             minutes = (now - state_age) / 60
-            if minutes <= config.automatic_restart_window:
+            # a negative age means the clock is behind the file (a Pi
+            # without a real-time clock boots on its last saved time).
+            # the file's real age is unknown, so it cannot be trusted.
+            if 0 <= minutes <= config.automatic_restart_window:
                 return False
         return True
 

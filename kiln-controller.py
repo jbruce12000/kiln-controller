@@ -2734,6 +2734,18 @@ def exit_signal_handler(signum, frame):
     sys.exit(0)
 
 
+def schedule_tick():
+    """fire any scheduled runs that are due, then arm the next tick. the
+    re-arm must always happen: an exception here that skipped it would
+    silently stop every scheduled firing until the process restarted."""
+    try:
+        scheduler.fire_due()
+    except Exception:
+        log.exception("scheduler tick failed")
+    finally:
+        gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
+
+
 def main():
     # Turn the heater off whenever the process gets to run code on its way
     # out: normal exit (atexit), SIGTERM, SIGINT, or an unhandled exception
@@ -2753,10 +2765,6 @@ def main():
     # run the scheduled runs background loop. this is a gevent greenlet
     # that yields to the hub, so it must NOT use blocking time.sleep.
     # gevent is not monkey-patched in this project.
-    def schedule_tick():
-        scheduler.fire_due()
-        gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
-
     gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
 
     # the firing list/csv export reads db/firings.db directly (indexed
