@@ -127,6 +127,97 @@ def test_fire_handles_callback_exception(scheduler):
 
 
 ########################################################################
+# overdue schedules
+########################################################################
+
+
+@pytest.fixture
+def max_late(monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "schedule_max_late", 60, raising=False)
+    return 60 * 60  # seconds
+
+
+def test_pending_skips_entry_overdue_past_max_late(scheduler, max_late):
+    entry = scheduler.add("a", time.time() - max_late - 60)
+    assert scheduler.pending() == []
+    runs = scheduler.list()
+    assert runs[0]["id"] == entry["id"]
+    assert runs[0]["fired"] is True
+    assert runs[0]["status"] == "skipped"
+
+
+def test_pending_keeps_entry_overdue_within_max_late(scheduler, max_late):
+    entry = scheduler.add("a", time.time() - max_late + 60)
+    assert [e["id"] for e in scheduler.pending()] == [entry["id"]]
+    assert scheduler.list()[0]["status"] == "pending"
+
+
+def test_overdue_entry_is_never_fired(scheduler, max_late):
+    fired = []
+    scheduler.fire_callback = lambda entry: fired.append(entry) or True
+    scheduler.add("a", time.time() - 7 * 24 * 3600)
+    scheduler.fire_due()
+    assert fired == []
+    assert scheduler.list()[0]["status"] == "skipped"
+
+
+def test_overdue_entry_emits_scheduled_run_missed(scheduler, max_late):
+    alerts = []
+    scheduler.alert_emit = lambda alert_id, context=None: alerts.append((alert_id, context))
+    entry = scheduler.add("a", time.time() - max_late - 60)
+    scheduler.pending()
+    assert len(alerts) == 1
+    alert_id, context = alerts[0]
+    assert alert_id == "scheduled_run_missed"
+    assert context["schedule_id"] == entry["id"]
+    assert context["profile"] == "a"
+    assert "late" in context["reason"]
+
+
+def test_overdue_alert_failure_does_not_break_pending(scheduler, max_late):
+    def boom(alert_id, context=None):
+        raise RuntimeError("alert sink down")
+
+    scheduler.alert_emit = boom
+    scheduler.add("a", time.time() - max_late - 60)
+    ok = scheduler.add("b", time.time() - 10)
+    assert [e["id"] for e in scheduler.pending()] == [ok["id"]]
+
+
+def test_max_late_of_zero_disables_the_limit(scheduler, monkeypatch):
+    import config
+
+    monkeypatch.setattr(config, "schedule_max_late", 0, raising=False)
+    entry = scheduler.add("a", time.time() - 7 * 24 * 3600)
+    assert [e["id"] for e in scheduler.pending()] == [entry["id"]]
+
+
+def test_chained_entry_is_not_subject_to_max_late(scheduler, max_late):
+    # a chained entry's start_time is only an estimate
+    entry = scheduler.add("b", time.time() - 2 * max_late, chain_after="run:7")
+    assert [e["id"] for e in scheduler.pending()] == [entry["id"]]
+
+
+def test_pending_skips_malformed_entry_and_keeps_the_rest(scheduler, max_late):
+    scheduler.schedules.append({"id": "bad", "profile": "x", "fired": False})
+    ok = scheduler.add("b", time.time() - 10)
+    assert [e["id"] for e in scheduler.pending()] == [ok["id"]]
+    bad = [e for e in scheduler.list() if e["id"] == "bad"][0]
+    assert bad["status"] == "skipped"
+
+
+@pytest.mark.parametrize("bad_time", [float("nan"), float("inf"), "soon", None])
+def test_pending_never_fires_a_non_finite_start_time(scheduler, max_late, bad_time):
+    scheduler.schedules.append(
+        {"id": "bad", "profile": "a", "start_time": bad_time, "fired": False, "status": "pending"}
+    )
+    assert scheduler.pending() == []
+    assert scheduler.list()[0]["status"] == "skipped"
+
+
+########################################################################
 # chaining a firing after another
 ########################################################################
 

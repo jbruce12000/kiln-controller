@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -8,6 +9,10 @@ import uuid
 import config
 
 log = logging.getLogger(__name__)
+
+# minutes a scheduled run may start after its time. config.schedule_max_late
+# overrides this; the fallback covers a config.py that predates the setting.
+DEFAULT_MAX_LATE = 60
 
 
 class Scheduler(object):
@@ -94,17 +99,43 @@ class Scheduler(object):
 
     def pending(self, now=None):
         """scheduled runs which should be (re)attempted. a plain run is
-        pending once its start time arrives. a chained run is pending
-        immediately; its start_time is only an estimate, and the fire
-        callback decides when the firing it follows really ends."""
+        pending once its start time arrives, unless it is overdue by more
+        than config.schedule_max_late minutes (the process was down, or
+        the clock jumped): that run is skipped instead of started with
+        nobody expecting it. a chained run is pending immediately; its
+        start_time is only an estimate, and the fire callback decides
+        when the firing it follows really ends."""
         now = time.time() if now is None else now
+        max_late = getattr(config, "schedule_max_late", DEFAULT_MAX_LATE) * 60
         pending = []
+        too_late = []
         with self.lock:
             for entry in self.schedules:
-                if not entry.get("fired") and (
-                    entry.get("chain_after") or entry["start_time"] <= now
-                ):
+                if entry.get("fired"):
+                    continue
+                if entry.get("chain_after"):
                     pending.append(entry)
+                    continue
+                try:
+                    late = now - float(entry["start_time"])
+                    if not math.isfinite(late):
+                        raise ValueError("start_time is not finite")
+                except (KeyError, TypeError, ValueError):
+                    too_late.append((entry, "its start time is missing or not a number"))
+                    continue
+                if late < 0:
+                    continue
+                if max_late and late > max_late:
+                    reason = "it is %d minutes late, more than the %d minute limit" % (
+                        late // 60,
+                        max_late // 60,
+                    )
+                    too_late.append((entry, reason))
+                    continue
+                pending.append(entry)
+        # outside the lock: skipping saves, and the lock is not reentrant
+        for entry, reason in too_late:
+            self.skip(entry, reason)
         return pending
 
     def mark_waiting(self, entry):
@@ -149,19 +180,26 @@ class Scheduler(object):
         elif entry.get("chain_after"):
             self.mark_waiting(entry)
         else:
-            self.mark_fired(entry, fired=True, status="skipped")
-            if self.alert_emit:
-                try:
-                    self.alert_emit(
-                        "scheduled_run_missed",
-                        context={
-                            "profile": entry.get("profile"),
-                            "schedule_id": entry.get("id"),
-                            "start_time": entry.get("start_time"),
-                        },
-                    )
-                except Exception as e:
-                    log.error("could not emit scheduled_run_missed: %s" % e)
+            self.skip(entry, "it could not be started when its time arrived")
+
+    def skip(self, entry, reason):
+        """give up on a scheduled run for good: mark it skipped and raise
+        scheduled_run_missed so someone knows it did not happen"""
+        log.error("schedule %s (%s) skipped: %s" % (entry.get("id"), entry.get("profile"), reason))
+        self.mark_fired(entry, fired=True, status="skipped")
+        if self.alert_emit:
+            try:
+                self.alert_emit(
+                    "scheduled_run_missed",
+                    context={
+                        "profile": entry.get("profile"),
+                        "schedule_id": entry.get("id"),
+                        "start_time": entry.get("start_time"),
+                        "reason": reason,
+                    },
+                )
+            except Exception as e:
+                log.error("could not emit scheduled_run_missed: %s" % e)
 
     def fire_due(self):
         """attempt to fire every scheduled run whose time has arrived"""
