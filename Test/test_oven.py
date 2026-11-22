@@ -372,6 +372,20 @@ def test_abort_run_tracks_ended_sequence_and_idle_since(no_auto_restarts):
     assert oven.ended_run_sequence == seq
 
 
+@pytest.mark.parametrize("action", ["abort_run", "run_profile"])
+def test_stop_and_new_run_take_the_oven_out_of_tuning(no_auto_restarts, action):
+    """the tuner's loop ends when oven.state is no longer TUNING, so the
+    main Stop button and a new run request must both change it"""
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.state = "TUNING"
+    if action == "abort_run":
+        oven.abort_run()
+    else:
+        oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    assert oven.state != "TUNING"
+
+
 def test_get_state():
     oven = Oven()
     state = oven.get_state()

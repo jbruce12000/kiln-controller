@@ -1,6 +1,11 @@
 import types
 
+import pytest
+
+import config
+import lib.tuner as tuner_module
 from lib.tuner import Tuner
+from lib.temp import to_c
 
 
 class StubOven:
@@ -100,3 +105,233 @@ def test_start_rejected_when_oven_busy():
     assert tuner.state == Tuner.ERROR
     assert "busy" in tuner.error
     assert oven.state == "RUNNING"
+
+
+########################################################################
+# the record loop: stop from outside, sensor faults, time and
+# temperature limits. these drive the real tuner loop against a stub
+# relay and a crude thermal model (+5 C per heating cycle, -5 C per cooling cycle).
+########################################################################
+
+
+class LoopOven:
+    """enough of an Oven for Tuner._record: a relay log, a sensor and,
+    for the simulated branch, heat_then_cool"""
+
+    def __init__(self, temp_c=20.0):
+        self.state = "IDLE"
+        self.target = 0
+        self.runtime = 0
+        self.heat = 0
+        self.time_step = 2
+        self.temp_c = temp_c
+        self.cool_step = 5
+        self.relay = []  # "on" / "off", in the order commanded
+        self.on_cycle = None  # callback(oven, n_cycles) run on each duty cycle
+        self.cycles = 0
+        self.over_errors = False
+        self.output = types.SimpleNamespace(heat=self._heat, cool=self._cool)
+        status = types.SimpleNamespace(over_error_limit=lambda: self.over_errors)
+        sensor = types.SimpleNamespace(temperature=lambda: self.temp_c, status=status)
+        self.board = types.SimpleNamespace(temp_sensor=sensor)
+
+    def _cycle(self, on):
+        self.cycles += 1
+        self.relay.append("on" if on else "off")
+        self.temp_c += 5 if on else -self.cool_step
+        if self.on_cycle:
+            self.on_cycle(self, self.cycles)
+
+    def _heat(self, secs):
+        self._cycle(True)
+
+    def _cool(self, secs):
+        if secs:
+            self._cycle(False)
+        else:  # cool(0): the tuner's final shutoff, not a duty cycle
+            self.relay.append("off")
+
+    def heat_then_cool(self):  # simulated branch
+        self._cycle(bool(self.heat))
+
+
+def assert_relay_off(oven):
+    """the real output was last told to switch off. the simulated oven
+    has no relay, so there is nothing to check on that branch."""
+    if not config.simulate:
+        assert oven.relay[-1] == "off"
+
+
+@pytest.fixture(params=[False, True], ids=["hardware", "simulated"])
+def loop(request, monkeypatch):
+    monkeypatch.setattr(config, "simulate", request.param)
+    oven = LoopOven()
+    tuner = Tuner(oven)
+
+    def never_write_config():
+        raise AssertionError("a test reached _apply_pid, which rewrites config.py")
+
+    monkeypatch.setattr(tuner, "_apply_pid", never_write_config)
+    return tuner, oven
+
+
+def test_loop_reaches_target_and_cools(loop):
+    """baseline for the tests below: the loop still does a normal tune"""
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+    tuner.state = Tuner.HEATING
+    oven.state = "TUNING"
+    tuner.start_time = tuner_module.time.time()
+
+    tuner._record(to_c(320))
+
+    # 300 F -> 320 F at 9 F per cycle, then back down
+    assert oven.relay[0] == "on" and oven.relay[-1] == "off"
+    assert not tuner._stop_requested
+
+
+@pytest.mark.parametrize("new_state", ["IDLE", "RUNNING"])
+def test_oven_leaving_tuning_ends_the_tune_with_relay_off(loop, new_state):
+    """the main Stop button (abort_run -> IDLE) and a new run request
+    (run_profile -> RUNNING) change oven.state but never told the tuner,
+    so the loop carried on and switched the relay back on"""
+    tuner, oven = loop
+
+    def stop_button(o, n):
+        if n == 3:
+            o.state = new_state
+
+    oven.on_cycle = stop_button
+
+    tuner.start(to_c(1000))
+
+    assert oven.cycles == 3
+    assert tuner.state == Tuner.IDLE
+    assert tuner.error is None
+    # the relay is left off, never switched back on after the stop
+    assert_relay_off(oven)
+    # a run that took the oven over keeps its state
+    assert oven.state == new_state
+
+
+@pytest.mark.parametrize("when", ["mid_cooling", "last_cooling_cycle"])
+def test_oven_leaving_tuning_during_cooling_ends_the_tune(loop, when):
+    """Stop pressed while cooling, or in the cycle that reaches the end
+    of the tune, must not go on to calculate and write PID values"""
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+    oven.cool_step = 1  # slow cooling, so there are several cooling cycles
+    target_c = to_c(310)
+
+    def stop_button(o, n):
+        if o.relay[-1] != "off":
+            return
+        if when == "mid_cooling" or o.temp_c <= target_c:
+            o.state = "IDLE"
+
+    oven.on_cycle = stop_button
+
+    tuner.start(target_c)
+
+    assert tuner.state == Tuner.IDLE
+    assert tuner.pid_values is None
+    assert tuner.error is None
+    assert_relay_off(oven)
+
+
+def test_thermocouple_error_limit_aborts_the_tune(loop):
+    """a failing thermocouple means the readings are stale or junk; the
+    loop used to heat on regardless"""
+    tuner, oven = loop
+
+    def go_bad(o, n):
+        if n == 2:
+            o.over_errors = True
+
+    oven.on_cycle = go_bad
+
+    tuner.start(to_c(1000))
+
+    assert tuner.state == Tuner.ERROR
+    assert "thermocouple" in tuner.error
+    assert oven.cycles == 2
+    assert_relay_off(oven)
+    assert oven.state == "IDLE"
+
+
+def test_thermocouple_error_limit_aborts_cooling_too(loop):
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+
+    def go_bad(o, n):
+        if "off" in o.relay:
+            o.over_errors = True
+
+    oven.on_cycle = go_bad
+
+    tuner.start(to_c(310))
+
+    assert tuner.state == Tuner.ERROR
+    assert "thermocouple" in tuner.error
+
+
+def test_wall_clock_limit_aborts_the_tune(loop, monkeypatch):
+    """a frozen reading below target used to keep the elements on for
+    hours; now the run is capped"""
+    tuner, oven = loop
+    monkeypatch.setattr(config, "tuner_max_minutes", 30, raising=False)
+    now = [1000.0]
+    monkeypatch.setattr(tuner_module, "time", types.SimpleNamespace(time=lambda: now[0]))
+
+    def minute_passes(o, n):
+        now[0] += 60
+        o.temp_c = 20.0  # sensor frozen
+
+    oven.on_cycle = minute_passes
+
+    tuner.start(to_c(1000))
+
+    assert tuner.state == Tuner.ERROR
+    assert "time limit" in tuner.error
+    assert 30 <= oven.cycles <= 32
+    assert_relay_off(oven)
+    assert oven.state == "IDLE"
+
+
+def test_wall_clock_limit_has_a_default(loop, monkeypatch):
+    """a config.py written before the setting existed still gets a cap"""
+    monkeypatch.delattr(config, "tuner_max_minutes", raising=False)
+    tuner, oven = loop
+    now = [1000.0]
+    monkeypatch.setattr(tuner_module, "time", types.SimpleNamespace(time=lambda: now[0]))
+
+    def hour_passes(o, n):
+        now[0] += 3600
+        o.temp_c = 20.0
+
+    oven.on_cycle = hour_passes
+
+    tuner.start(to_c(1000))
+
+    assert tuner.state == Tuner.ERROR
+    assert "time limit" in tuner.error
+    assert oven.cycles <= 12
+
+
+def test_emergency_temp_is_not_skipped_when_target_is_reached(loop):
+    """the target-reached break used to come before the emergency check,
+    so a reading past both was treated as a normal end of heating"""
+    tuner, oven = loop
+    limit_c = to_c(config.emergency_shutoff_temp)
+
+    def jump(o, n):
+        o.temp_c = limit_c + 10
+
+    oven.on_cycle = jump
+
+    tuner.start(limit_c - 100)
+
+    assert tuner.state == Tuner.ERROR
+    assert "emergency" in tuner.error
+    assert oven.cycles == 1
+    assert_relay_off(oven)

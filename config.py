@@ -203,6 +203,12 @@ emergency_heat_rate_window = 22.5  # minutes
 # temperature. simulated sensors are never stale. set to 0 to disable.
 emergency_stale_reading_seconds = 30
 
+# the PID auto-tuner (web interface) drives the relay itself and is not
+# covered by the emergency checks above, so it has its own limit: a tune
+# (heating plus cooling) that runs longer than this many minutes is
+# stopped and the relay is switched off.
+tuner_max_minutes = 480
+
 # If the current temperature is outside the pid control window,
 # delay the schedule until it does back inside. This allows for heating
 # and cooling as fast as possible and not continuing until temp is reached.

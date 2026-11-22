@@ -1,10 +1,11 @@
+import math
 import os
 import re
 import time
 import logging
 
 import config
-from temp import to_display, delta_to_c
+from temp import to_display, to_c, delta_to_c
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +42,33 @@ ZN_TABLES = {
 }
 
 DEFAULT_METHOD = "critically_damped"
+
+# used when config.py predates the tuner_max_minutes setting
+DEFAULT_MAX_MINUTES = 480
+
+# a tune needs a real temperature rise to measure, and the kiln coasts
+# upward after the relay goes off, so a target must sit this far (degrees
+# celsius) above the current temperature and below emergency_shutoff_temp
+MIN_TARGET_ABOVE_CURRENT = 10
+MIN_TARGET_BELOW_EMERGENCY = 50
+
+
+def check_target(target_c, current_c):
+    """return an error message if target_c (celsius) is not a safe
+    target for a tune starting at current_c, otherwise None"""
+    lowest = current_c + MIN_TARGET_ABOVE_CURRENT
+    highest = to_c(config.emergency_shutoff_temp) - MIN_TARGET_BELOW_EMERGENCY
+    if target_c < lowest:
+        return "target_temp must be at least %.0f %s (current temperature plus a margin)" % (
+            math.ceil(to_display(lowest)),
+            config.temp_scale,
+        )
+    if target_c > highest:
+        return "target_temp must be at most %.0f %s (emergency_shutoff_temp minus a margin)" % (
+            math.floor(to_display(highest)),
+            config.temp_scale,
+        )
+    return None
 
 
 def _line(a, b, x):
@@ -186,16 +214,19 @@ class Tuner:
             self.state = self.ERROR
             self.error = str(e)
         finally:
-            # always shut off the relay and return oven to idle
+            # always shut off the relay, whatever ended the tune
             try:
                 if not config.simulate:
                     self.oven.output.cool(0)
-                else:
-                    self.oven.target = 0
             except Exception:
                 pass
-            self.oven.state = "IDLE"
-            self.oven.heat = 0
+            # return the oven to idle, but only if it is still ours. if
+            # Stop or a new run already changed the state, leave it be
+            if self.oven.state == "TUNING":
+                if config.simulate:
+                    self.oven.target = 0
+                self.oven.state = "IDLE"
+                self.oven.heat = 0
 
     def _record(self, target_temp_c):
         """Heat to target, then cool back to target, recording temperature
@@ -211,8 +242,7 @@ class Tuner:
         )
 
         while True:
-            if self._stop_requested:
-                log.info("heating phase aborted by user")
+            if self._aborted("heating"):
                 return
 
             if using_sim:
@@ -223,6 +253,7 @@ class Tuner:
             temp = self.oven.board.temp_sensor.temperature() + delta_to_c(
                 config.thermocouple_offset
             )
+            self._check_limits(temp)
             self.csv_data.append((time.time(), to_display(temp)))
 
             # update oven attributes so OvenWatcher broadcasts progress
@@ -249,15 +280,7 @@ class Tuner:
                 )
                 break
 
-            # safety check
-            if to_display(temp) >= config.emergency_shutoff_temp:
-                raise ValueError(
-                    "emergency shutoff: temperature %.1f reached "
-                    "emergency_shutoff_temp %.1f"
-                    % (to_display(temp), config.emergency_shutoff_temp)
-                )
-
-        if self._stop_requested:
+        if self._aborted("heating"):
             return
 
         # --- cooling phase ---
@@ -271,8 +294,7 @@ class Tuner:
         )
 
         while True:
-            if self._stop_requested:
-                log.info("cooling phase aborted by user")
+            if self._aborted("cooling"):
                 return
 
             if using_sim:
@@ -283,6 +305,7 @@ class Tuner:
             temp = self.oven.board.temp_sensor.temperature() + delta_to_c(
                 config.thermocouple_offset
             )
+            self._check_limits(temp)
             self.csv_data.append((time.time(), to_display(temp)))
 
             self.oven.runtime = time.time() - self.start_time
@@ -306,6 +329,42 @@ class Tuner:
                     % (to_display(temp), config.temp_scale, elapsed)
                 )
                 break
+
+        # a Stop in the final cycle must still prevent the calculation
+        # and the write to config.py; start() reads _stop_requested
+        self._aborted("cooling")
+
+    def _aborted(self, phase):
+        """True if the tune should end quietly because it was stopped.
+        besides the tuner's own stop(), this notices the oven leaving
+        TUNING: Stop (abort_run) sets it to IDLE and a new run sets it to
+        RUNNING, and neither calls the tuner."""
+        if self._stop_requested:
+            log.info("%s phase aborted by user" % phase)
+            return True
+        if self.oven.state != "TUNING":
+            log.info("%s phase aborted, oven state is now %s" % (phase, self.oven.state))
+            self._stop_requested = True
+            return True
+        return False
+
+    def _check_limits(self, temp):
+        """raise ValueError if the tune must end for safety. the oven's
+        own emergency checks do not run while it is TUNING, so the
+        sensor, temperature and time limits are checked here after every
+        reading, in both phases. temp is celsius."""
+        if self.oven.board.temp_sensor.status.over_error_limit():
+            raise ValueError("too many thermocouple errors, tune aborted")
+
+        if to_display(temp) >= config.emergency_shutoff_temp:
+            raise ValueError(
+                "emergency shutoff: temperature %.1f reached "
+                "emergency_shutoff_temp %.1f" % (to_display(temp), config.emergency_shutoff_temp)
+            )
+
+        max_minutes = getattr(config, "tuner_max_minutes", DEFAULT_MAX_MINUTES)
+        if time.time() - self.start_time > max_minutes * 60:
+            raise ValueError("tuner time limit of %s minutes exceeded" % max_minutes)
 
     def _calculate(self):
         """Parse recorded data and compute Ziegler-Nichols PID values."""
