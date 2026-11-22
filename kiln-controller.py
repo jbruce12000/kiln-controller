@@ -8,6 +8,7 @@ import sys
 import csv
 import logging
 import json
+import math
 import datetime
 import tarfile
 import io
@@ -40,7 +41,7 @@ script_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, script_dir + "/lib/")
 profile_path = config.kiln_profiles_directory
 
-from temp import f_to_c, c_to_f, to_c, display_scale, profile_to_c, profile_units
+from temp import f_to_c, c_to_f, to_c, to_display, display_scale, profile_to_c, profile_units
 
 # refuse to start on a temp_scale that is neither c nor f: every setting in
 # config.py is read in that scale, so a wrong guess loosens the safety limits.
@@ -136,11 +137,14 @@ def handle_api():
             startat = bottle.request.json["startat"]
 
         try:
-            if not start_run(wanted, startat):
-                return {"success": False, "error": "profile %s not found" % wanted}
+            started = start_run(wanted, startat)
         except OvenBusyError as e:
             log.error("api run of profile %s rejected: %s" % (wanted, e))
             return {"success": False, "error": str(e)}
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        if not started:
+            return {"success": False, "error": "profile %s not found" % wanted}
 
     # schedule a kiln run for a future date and time
     if bottle.request.json["cmd"] == "schedule":
@@ -1509,6 +1513,7 @@ def start_run(wanted, startat=0, allow_seek=None):
     the beginning regardless of the current kiln temperature.
     returns True if the run started, False if the profile was not found.
     raises OvenBusyError if the oven is not idle.
+    raises ValueError, without starting, if the profile data is invalid.
     """
     if allow_seek is None:
         allow_seek = True
@@ -1521,6 +1526,12 @@ def start_run(wanted, startat=0, allow_seek=None):
         log.error("profile %s not found" % wanted)
         return False
 
+    # never run data that is not a clean list of [time, temp] points
+    error = profile_shape_error(profile.get("data"))
+    if error:
+        log.error("refusing to run profile %s: %s" % (wanted, error))
+        raise ValueError("profile %s is invalid: %s" % (wanted, error))
+
     # disk profiles tagged temp_units "c" are already internal celsius.
     # legacy profiles predate temp_units and are stored in fahrenheit.
     # convert those to celsius before running, the same way the ui does.
@@ -1530,6 +1541,11 @@ def start_run(wanted, startat=0, allow_seek=None):
     except ValueError as e:
         log.error("not running profile %s: %s" % (wanted, e))
         return False
+
+    error = profile_range_error(profile["data"])
+    if error:
+        log.error("refusing to run profile %s: %s" % (wanted, error))
+        raise ValueError("profile %s is invalid: %s" % (wanted, error))
 
     # FIXME juggling of json should happen in the Profile class
     profile_json = json.dumps(profile)
@@ -1660,7 +1676,12 @@ def fire_scheduled_run(entry):
     startat = entry.get("startat", 0) or 0
     # a scheduled run always starts from the beginning (or the requested
     # startat) regardless of how hot the kiln is from a previous run.
-    if not start_run(entry["profile"], startat, allow_seek=False):
+    try:
+        started = start_run(entry["profile"], startat, allow_seek=False)
+    except ValueError as e:
+        log.error("schedule %s could not fire: %s" % (entry["id"], e))
+        return False
+    if not started:
         log.error(
             "schedule %s could not fire, profile %s not found" % (entry["id"], entry["profile"])
         )
@@ -2032,8 +2053,14 @@ def import_profile(profile):
         raise ValueError("invalid profile name")
     if not isinstance(profile.get("data"), list):
         raise ValueError("profile has no data")
+    error = profile_shape_error(profile["data"])
+    if error:
+        raise ValueError(error)
     profile["name"] = str(profile["name"])
     profile = profile_to_c(profile)
+    error = profile_range_error(profile["data"])
+    if error:
+        raise ValueError(error)
     os.makedirs(profile_path, exist_ok=True)
     filepath = os.path.join(profile_path, profile["name"] + ".json")
     with open(filepath, "w+") as f:
@@ -2356,6 +2383,9 @@ def handle_control():
                         try:
                             # the profile comes in display scale from the ui,
                             # store/use it internally in celsius
+                            error = display_profile_error(profile_obj)
+                            if error:
+                                raise ValueError(error)
                             profile = Profile(json.dumps(add_temp_units(profile_obj)))
                             oven.run_profile(profile)
                             ovenWatcher.record(profile)
@@ -2431,6 +2461,9 @@ def handle_storage():
                         )
                         msgdict["resp"] = "FAIL"
                         msgdict["error"] = invalid_profile_name_error(name)
+                    elif error := display_profile_error(profile_obj):
+                        msgdict["resp"] = "FAIL"
+                        msgdict["error"] = error
                     elif save_profile(profile_obj, force):
                         msgdict["resp"] = "OK"
                     else:
@@ -2483,6 +2516,80 @@ def valid_profile_name(name):
     return bool(re.match(r"^[A-Za-z0-9._-]+$", name))
 
 
+# lowest profile temperature accepted, in celsius. it only has to catch
+# garbage; a target below ambient just leaves the heater off.
+PROFILE_MIN_TEMP_C = -50
+
+
+def profile_shape_error(data):
+    """why profile data is not a clean list of [time, temperature] points,
+    or None. checks only what needs no unit knowledge, so it is safe to
+    run before any conversion: at least 2 points, each a pair of finite
+    numbers (not strings, booleans or null), time >= 0 and non-decreasing."""
+    if not isinstance(data, (list, tuple)) or len(data) < 2:
+        return "profile data must be a list of at least 2 [time, temperature] points"
+    previous = None
+    for n, point in enumerate(data, 1):
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return "point %d is not a [time, temperature] pair" % n
+        for value in point:
+            try:
+                finite = (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                )
+            except OverflowError:  # an integer too large for a float
+                finite = False
+            if not finite:
+                return "point %d: time and temperature must be finite numbers" % n
+        seconds = point[0]
+        if seconds < 0:
+            return "point %d: time must not be negative" % n
+        if previous is not None and seconds < previous:
+            return "point %d: time %s is earlier than the previous point (%s)" % (
+                n,
+                seconds,
+                previous,
+            )
+        previous = seconds
+    return None
+
+
+def profile_range_error(data):
+    """why a profile's temperatures, which must already be in celsius and
+    have passed profile_shape_error, are not acceptable, or None. a target
+    above emergency_shutoff_temp would only ever trip the emergency stop."""
+    limit = to_c(config.emergency_shutoff_temp)
+    for n, (_, temp) in enumerate(data, 1):
+        if temp < PROFILE_MIN_TEMP_C:
+            return "point %d: temperature %.0f C is below the minimum of %.0f C" % (
+                n,
+                temp,
+                PROFILE_MIN_TEMP_C,
+            )
+        if temp > limit + 1e-6:
+            return "point %d: temperature %.0f %s is above the emergency shutoff of %.0f %s" % (
+                n,
+                to_display(temp),
+                config.temp_scale.upper(),
+                to_display(limit),
+                config.temp_scale.upper(),
+            )
+    return None
+
+
+def display_profile_error(profile):
+    """why a profile from the ui (data in the display scale) cannot be
+    saved or run, or None."""
+    if not isinstance(profile, dict):
+        return "profile must be an object"
+    error = profile_shape_error(profile.get("data"))
+    if error:
+        return error
+    return profile_range_error([(secs, to_c(temp)) for (secs, temp) in profile["data"]])
+
+
 def invalid_profile_name_error(name):
     """human-readable reason a schedule name was rejected for saving.
     shown in the web ui, which slugifies names before sending but must
@@ -2524,6 +2631,10 @@ def save_profile(profile, force=False):
             "refusing to save profile with unsafe name %r"
             % (profile.get("name") if isinstance(profile, dict) else profile,)
         )
+        return False
+    error = display_profile_error(profile)
+    if error:
+        log.error("refusing to save profile %s: %s" % (profile["name"], error))
         return False
     profile = add_temp_units(profile)
     profile_json = json.dumps(profile)
