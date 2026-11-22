@@ -2602,8 +2602,9 @@ def invalid_profile_name_error(name):
 
 def get_profiles():
     """return all readable profiles in the display scale. corrupt or
-    malformed files are skipped so one bad file cannot break the
-    storage websocket for every client."""
+    malformed files, and profiles whose data cannot be converted, are
+    skipped so one bad file cannot break the storage websocket for every
+    client."""
     try:
         profile_files = os.listdir(profile_path)
     except OSError:
@@ -2620,9 +2621,13 @@ def get_profiles():
         if not isinstance(profile, dict):
             log.error("skipping malformed profile %s" % (path))
             continue
+        try:
+            profile = normalize_temp_units([profile])[0]
+        except Exception as e:
+            log.error("skipping profile %s that could not be converted: %s" % (path, e))
+            continue
         profiles.append(profile)
-    profiles = normalize_temp_units(profiles)
-    return json.dumps(sorted(profiles, key=lambda x: x.get("name", "")))
+    return json.dumps(sorted(profiles, key=lambda x: str(x.get("name") or "")))
 
 
 def save_profile(profile, force=False):

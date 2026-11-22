@@ -2997,3 +2997,69 @@ def test_start_run_accepts_shipped_profiles(monkeypatch):
     for name in names:
         assert controller.start_run(name) is True
     assert len(runs) == len(names)
+
+
+# get_profiles survives malformed files
+
+
+MALFORMED_FILES = {
+    "strings": {"name": "strings", "data": [["0", "20"], ["60", "1000"]]},
+    "triples": {"name": "triples", "temp_units": "c", "data": [[0, 20, 1], [60, 100, 1]]},
+    "null-temp": {"name": "null-temp", "temp_units": "c", "data": [[0, 20], [60, None]]},
+    "data-string": {"name": "data-string", "temp_units": "c", "data": "abc"},
+    "data-missing": {"name": "data-missing", "temp_units": "c"},
+    "number-name": {"name": 5, "data": [[0, 20], [60, 100]]},
+    "null-name": {"name": None, "data": [[0, 20], [60, 100]]},
+    "odd-units": {"name": "odd-units", "temp_units": ["c"], "data": [[0, 20], [60, 100]]},
+}
+
+
+@pytest.mark.parametrize("scale", ["f", "c"])
+@pytest.mark.parametrize("bad", sorted(MALFORMED_FILES))
+def test_get_profiles_survives_one_malformed_file(monkeypatch, tmp_path, scale, bad):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    monkeypatch.setattr(config, "temp_scale", scale)
+    (tmp_path / "good.json").write_text(
+        json.dumps({"name": "good", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "bad.json").write_text(json.dumps(MALFORMED_FILES[bad]))
+
+    profiles = json.loads(controller.get_profiles())  # must not raise
+
+    assert "good" in [p["name"] for p in profiles]
+
+
+def test_get_profiles_skips_unconvertible_profile_with_a_log(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    (tmp_path / "a.json").write_text(
+        json.dumps({"name": "a", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "b.json").write_text(
+        json.dumps({"name": "b", "temp_units": "c", "data": [[0, "x"], [100, 100]]})
+    )
+    (tmp_path / "c.json").write_text(
+        json.dumps({"name": "c", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+
+    with caplog.at_level("ERROR"):
+        profiles = json.loads(controller.get_profiles())
+
+    assert [p["name"] for p in profiles] == ["a", "c"]
+    assert "b.json" in caplog.text
+    # the good ones were still converted to the display scale
+    assert profiles[0]["data"] == [[0, 32.0], [100, 212.0]]
+
+
+def test_handle_storage_get_survives_malformed_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    (tmp_path / "good.json").write_text(
+        json.dumps({"name": "good", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "bad.json").write_text(
+        json.dumps({"name": "bad", "temp_units": "c", "data": [[0, "x"], [100, 100]]})
+    )
+    ws = FakeWebSocket(["GET", "GET"])
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    controller.handle_storage()
+    assert [p["name"] for p in json.loads(ws.sent[0])] == ["good"]
+    assert [p["name"] for p in json.loads(ws.sent[1])] == ["good"]  # still serving
