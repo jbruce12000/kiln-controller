@@ -5,7 +5,7 @@ description = "Turns a Raspberry Pi into an inexpensive, web-enabled kiln contro
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "bottle ==0.13.4",
+    "bottle==0.13.5",
     "gevent ==26.9.0",
     "gevent-websocket ==0.10.1",
     "greenlet ==3.5.6",
