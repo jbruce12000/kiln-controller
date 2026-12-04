@@ -1827,11 +1827,102 @@ def test_handle_tune_start_allowed_after_done(monkeypatch):
 
     monkeypatch.setattr(controller, "tuner", StubTuner())
     monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "_current_temp", lambda: 20.0, raising=False)
     resp = tune_call({"cmd": "start", "target_temp": 200}, monkeypatch)
     assert resp["success"] is True
     assert done.wait(2)
     # 200 display degF converted to internal celsius
     assert started == [(pytest.approx((5 / 9) * (200 - 32)), "critically_damped", 8)]
+
+
+@pytest.fixture
+def tune_start(monkeypatch):
+    """call /api/tune start against an idle oven at 20 C (68 F) and a
+    tuner that records whether it was started"""
+    started = []
+
+    class StubTuner:
+        state = "IDLE"
+
+        def start(self, *args, **kwargs):
+            started.append(args)
+
+    monkeypatch.setattr(controller, "tuner", StubTuner())
+    monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "_current_temp", lambda: 20.0, raising=False)
+
+    def call(**body):
+        return tune_call({"cmd": "start", **body}, monkeypatch)
+
+    call.started = started
+    return call
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "abc",
+        True,
+        [200],
+        50,  # below the current 68 F
+        72,  # above the current temperature, but inside the margin
+        5000,
+        2264,  # emergency_shutoff_temp itself
+        2200,  # inside the margin below emergency_shutoff_temp
+    ],
+)
+def test_handle_tune_start_rejects_bad_target(tune_start, target):
+    resp = tune_start(target_temp=target)
+    assert resp["success"] is False
+    assert "target_temp" in resp["error"]
+    assert tune_start.started == []
+
+
+@pytest.mark.parametrize("target", [90, 200, 2000])
+def test_handle_tune_start_accepts_sane_target(tune_start, target):
+    resp = tune_start(target_temp=target)
+    assert resp["success"] is True
+
+
+def test_handle_tune_start_target_limits_follow_temp_scale(tune_start, monkeypatch):
+    """500 is fine in F but is above emergency_shutoff_temp in C"""
+    monkeypatch.setattr(config, "temp_scale", "c")
+    monkeypatch.setattr(config, "emergency_shutoff_temp", 1240)
+    assert tune_start(target_temp=1000)["success"] is True
+    resp = tune_start(target_temp=1300)
+    assert resp["success"] is False
+    assert "target_temp" in resp["error"]
+    # 25 C is only 5 C above the current 20 C
+    assert tune_start(target_temp=25)["success"] is False
+
+
+def test_handle_tune_start_rejects_target_when_temperature_unreadable(tune_start, monkeypatch):
+    monkeypatch.setattr(controller.oven, "_current_temp", lambda: None, raising=False)
+    resp = tune_start(target_temp=200)
+    assert resp["success"] is False
+    assert "temperature" in resp["error"]
+    assert tune_start.started == []
+
+
+@pytest.mark.parametrize("method", ["bogus", None, 5, ["quarter_decay"], ""])
+def test_handle_tune_start_rejects_unknown_method_up_front(tune_start, method):
+    """an unknown method used to be found only after a full heat and
+    cool cycle"""
+    resp = tune_start(target_temp=200, method=method)
+    assert resp["success"] is False
+    assert "method" in resp["error"]
+    assert tune_start.started == []
+
+
+@pytest.mark.parametrize("divisor", [float("nan"), float("inf"), "x", 1])
+def test_handle_tune_start_rejects_bad_tangent_divisor(tune_start, divisor):
+    resp = tune_start(target_temp=200, tangent_divisor=divisor)
+    assert resp["success"] is False
+    assert "tangent_divisor" in resp["error"]
+    assert tune_start.started == []
 
 
 def test_handle_api_stop(monkeypatch):

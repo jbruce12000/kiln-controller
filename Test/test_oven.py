@@ -372,6 +372,17 @@ def test_abort_run_tracks_ended_sequence_and_idle_since(no_auto_restarts):
     assert oven.ended_run_sequence == seq
 
 
+def test_stop_takes_the_oven_out_of_tuning(no_auto_restarts):
+    """the tuner's loop ends when oven.state is no longer TUNING, so the
+    main Stop button must change it. (A new run request cannot: run_profile
+    refuses to start unless the oven is idle, and TUNING is not idle.)"""
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.state = "TUNING"
+    oven.abort_run()
+    assert oven.state != "TUNING"
+
+
 def test_get_state():
     oven = Oven()
     state = oven.get_state()
