@@ -1665,3 +1665,26 @@ def test_preview_modal_markup():
         "btn_preview_install",
     ):
         assert 'id="%s"' % id_ in html
+
+
+def test_firing_csv_download_warns_and_ignores_repeat_clicks(js):
+    """on the kiln's Pi a long firing takes about 40 s to build. the page
+    must say so, and a second click while it builds must not start a
+    second render on the Pi's single core."""
+    src = open(JS_PATH).read()
+    js.eval("var firingCsvBusy = false;")
+    js.eval(extract_function(src, "downloadFiringCsv"))
+    js.eval(
+        """
+        var fetchCalls = 0, growls = [];
+        function $(id) { return { value: '15' }; }
+        function fetch(url) { fetchCalls += 1; return new Promise(function () {}); }
+        function showGrowl(html, type, delay) { growls.push(html); }
+        downloadFiringCsv();
+        downloadFiringCsv();
+        """
+    )
+    assert js.eval("fetchCalls") == 1
+    assert js.eval("growls.length") == 2
+    assert "Building" in js.eval("growls[0]")
+    assert "already" in js.eval("growls[1]")
