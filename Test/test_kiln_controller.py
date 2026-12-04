@@ -2617,6 +2617,99 @@ def test_api_profiles_remote_preview_rejects_bad_path(monkeypatch, path):
     assert body["success"] is False
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "pottery/cone-05.json",
+        "glass/slumped_plate.v2.json",
+        "a.b/c-d.json",
+        "pottery/..x.json",
+    ],
+)
+def test_remote_path_error_accepts_category_slash_name(path):
+    assert controller._remote_path_error(path) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        None,
+        ["pottery/x.json"],
+        "x.json",  # no category
+        "pottery/x.txt",
+        "pottery/x.json/",
+        "pottery/sub/x.json",  # extra slash
+        "/pottery/x.json",
+        "../x.json",
+        "./x.json",
+        "pottery/...json",  # name is ".."
+        "pottery/..json",  # name is "."
+        "pottery/.json",  # empty name
+        "../../etc/passwd.json",
+        "%2e%2e/x.json",  # percent-encoded dot segments
+        "pottery/%2e%2e%2fother.json",
+        "pottery/x%2fy.json",
+        "pottery/x?y.json",
+        "pottery/x#y.json",
+        "pottery/x\n.json",  # "$" would let a trailing newline through
+        "pottery/x y.json",
+        "pottery\\x.json",
+        "pottery/x'.json",
+    ],
+)
+def test_remote_path_error_rejects(path):
+    assert controller._remote_path_error(path)
+
+
+def test_api_profiles_remote_import_rejects_percent_encoded_traversal(monkeypatch, tmp_path):
+    def no_get(*a, **k):
+        raise AssertionError("must not download")
+
+    monkeypatch.setattr(controller.requests, "get", no_get)
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    out, resp = post_json(
+        "/api/profiles/remote/import", {"path": "%2e%2e/%2e%2e/someone/else/main/x.json"}
+    )
+    assert out["status"] == "400 Bad Request"
+    assert json.loads(resp)["success"] is False
+
+
+def test_list_remote_profiles_skips_hostile_names_and_categories(monkeypatch, tmp_path):
+    good = {"name": "ok-one", "category": "pottery", "data": [[0, 65]]}
+    hostile = [
+        {"name": "a');alert(1);('", "category": "pottery"},
+        {"name": "fine", "category": "</option><img src=x onerror=alert(1)>"},
+        {"name": "x", "category": "a/b"},
+        {"name": "x/y", "category": "pottery"},
+        {"name": "x%2e", "category": "pottery"},
+        {"name": "fine", "category": ".."},
+        {"name": "x\n", "category": "pottery"},
+        {"name": "fine", "category": "ok", "tags": ["<b>"]},  # tags are only shown as text
+    ]
+    monkeypatch.setattr(controller.requests, "get", lambda *a, **k: FakeResp([good] + hostile))
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    _reset_remote_cache(monkeypatch)
+    data = controller.list_remote_profiles(force=True)
+    assert data["success"] is True
+    assert [p["path"] for p in data["profiles"]] == ["pottery/ok-one.json", "ok/fine.json"]
+    assert data["categories"] == ["pottery", "ok"]
+    assert data["tags"] == ["<b>"]
+
+
+def test_list_remote_profiles_logs_skipped_entries(monkeypatch, tmp_path):
+    entry = {"name": "a');alert(1);('", "category": "pottery"}
+    monkeypatch.setattr(controller.requests, "get", lambda *a, **k: FakeResp([entry]))
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    _reset_remote_cache(monkeypatch)
+    messages = []
+    monkeypatch.setattr(controller.log, "warning", lambda msg, *a: messages.append(msg % a))
+    data = controller.list_remote_profiles(force=True)
+    assert data["profiles"] == []
+    assert len(messages) == 1
+    assert "skipping" in messages[0]
+
+
 def test_api_profiles_remote_preview_invalid_profile(monkeypatch):
     monkeypatch.setattr(controller.requests, "get", lambda *a, **k: FakeResp({"name": "x"}))
     status, body = get_path("/api/profiles/remote/preview", "path=pottery%2Fx.json")

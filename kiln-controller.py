@@ -1977,6 +1977,17 @@ def list_remote_profiles(force=False):
                 continue
             name = str(entry["name"])
             category = str(entry.get("category") or "uncategorized")
+            local_name = name + ".json"
+            path = "%s/%s" % (category, local_name)
+            # the index is remote data: only names that are safe as a
+            # filename and as a url path segment are listed
+            if (
+                not valid_profile_name(name)
+                or not valid_profile_name(category)
+                or _remote_path_error(path, check_repo=False)
+            ):
+                log.warning("skipping community profile with an unsafe name or category: %r", path)
+                continue
             entry_tags = [str(t) for t in (entry.get("tags") or []) if str(t).strip()]
             if category not in seen_cats:
                 seen_cats.add(category)
@@ -1985,12 +1996,11 @@ def list_remote_profiles(force=False):
                 if tag not in seen_tags:
                     seen_tags.add(tag)
                     tags.append(tag)
-            local_name = name + ".json"
             profiles.append(
                 {
                     "category": category,
                     "name": name,
-                    "path": "%s/%s" % (category, local_name),
+                    "path": path,
                     "tags": entry_tags,
                     "description": entry.get("description") or "",
                     "units": entry.get("units") or "",
@@ -2038,11 +2048,21 @@ def api_profiles_remote():
     return json.dumps(list_remote_profiles())
 
 
-def _remote_path_error(path):
-    """why a community profile path cannot be fetched, or None if it can"""
-    if not path or ".." in path or not path.endswith(".json"):
+def _remote_path_error(path, check_repo=True):
+    """why a community profile path cannot be fetched, or None if it can.
+    the path must be exactly <category>/<name>.json, each part made of
+    letters, numbers, dots, dashes and underscores and not "." or "..".
+    that leaves no "%", "?", "#" or extra "/" to smuggle a different url
+    past requests, which resolves percent-encoded dot segments."""
+    if not isinstance(path, str) or not path.endswith(".json"):
         return "invalid profile path"
-    if not _repo_owner_repo():
+    parts = path[: -len(".json")].split("/")
+    if len(parts) != 2:
+        return "invalid profile path"
+    for part in parts:
+        if part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+            return "invalid profile path"
+    if check_repo and not _repo_owner_repo():
         return "kiln_profiles_repo must be a github.com URL"
     return None
 
