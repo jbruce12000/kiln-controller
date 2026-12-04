@@ -8,7 +8,7 @@ import os
 import digitalio
 import adafruit_bitbangio as bitbangio
 import statistics
-from temp import to_c, to_display, delta_to_c, delta_to_display, display_pidstats
+from temp import to_c, to_display, delta_to_c, delta_to_display, display_pidstats, profile_to_c
 
 log = logging.getLogger(__name__)
 
@@ -1079,8 +1079,11 @@ class Oven(threading.Thread):
             if obj.get("name") != wanted:
                 continue
             try:
-                return Profile(json.dumps(obj))
-            except Exception:
+                # stored files may be legacy fahrenheit (no temp_units);
+                # the oven runs in celsius, as in start_run
+                return Profile(json.dumps(profile_to_c(obj)))
+            except Exception as e:
+                duplog.error("automatic restart: cannot use profile file %s: %s" % (filename, e))
                 continue
         return None
 

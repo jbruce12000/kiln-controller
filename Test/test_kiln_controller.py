@@ -676,6 +676,73 @@ def test_add_temp_units_f_scale_converts(monkeypatch):
     assert out["data"] == [(0, 0.0), (100, 100.0)]
 
 
+def test_add_temp_units_capital_f_scale_converts_like_lowercase(monkeypatch):
+    # temp_scale "F" used to skip the conversion, so a profile entered as
+    # 1800 was stored tagged "c" and run as 1800 C
+    monkeypatch.setattr(config, "temp_scale", "F")
+    out = controller.add_temp_units({"name": "x", "data": [[0, 32], [100, 1832]]})
+    assert out["temp_units"] == "c"
+    assert out["data"][1][1] == pytest.approx(1000)
+
+
+def test_normalize_temp_units_capital_f_scale(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "F")
+    out = controller.normalize_temp_units([{"name": "a", "temp_units": "c", "data": [[0, 100]]}])
+    assert out[0]["temp_units"] == "f"
+    assert out[0]["data"][0][1] == pytest.approx(212)
+
+
+def test_normalize_temp_units_capital_c_tag(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "f")
+    out = controller.normalize_temp_units([{"name": "a", "temp_units": "C", "data": [[0, 100]]}])
+    assert out[0]["temp_units"] == "f"
+    assert out[0]["data"][0][1] == pytest.approx(212)
+
+
+def test_profile_for_display_capital_scale_and_tags(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "F")
+    out = controller.profile_for_display({"name": "a", "temp_units": "C", "data": [[0, 100]]})
+    assert out["temp_units"] == "f"
+    assert out["data"] == [[0, pytest.approx(212)]]
+
+
+def test_profile_for_display_rejects_unknown_temp_units():
+    with pytest.raises(ValueError):
+        controller.profile_for_display({"name": "a", "temp_units": "kelvin", "data": [[0, 100]]})
+
+
+def test_get_config_reports_normalised_temp_scale(monkeypatch):
+    # the web ui compares temp_scale == "c" exactly
+    monkeypatch.setattr(config, "temp_scale", "C")
+    assert json.loads(controller.get_config())["temp_scale"] == "c"
+    monkeypatch.setattr(config, "temp_scale", "F")
+    assert json.loads(controller.get_config())["temp_scale"] == "f"
+
+
+def test_controller_refuses_to_start_with_invalid_temp_scale(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "kelvin")
+    with pytest.raises(SystemExit, match="temp_scale"):
+        load_controller()
+
+
+def test_save_config_rejects_invalid_temp_scale_and_restores(monkeypatch, tmp_path):
+    cfg = tmp_path / "config.py"
+    cfg.write_text('temp_scale = "f"\n')
+    monkeypatch.setattr(config, "__file__", str(cfg))
+    monkeypatch.setattr(config, "temp_scale", "f")
+    monkeypatch.setattr(
+        controller,
+        "reload_config_module",
+        lambda: exec(cfg.read_text(), config.__dict__),
+    )
+    with pytest.raises(ValueError, match="temp_scale"):
+        controller.save_config('temp_scale = "kelvin"\n')
+    assert cfg.read_text() == 'temp_scale = "f"\n'
+    assert config.temp_scale == "f"
+    controller.save_config('temp_scale = "C"\n')
+    assert config.temp_scale == "C"
+
+
 def test_add_temp_units_c_scale_no_conversion(monkeypatch):
     monkeypatch.setattr(config, "temp_scale", "c")
     profile = {"name": "x", "data": [[0, 0], [100, 100]]}
@@ -1247,6 +1314,43 @@ def test_start_run_converts_legacy_fahrenheit_profile(monkeypatch):
     assert started[0] == pytest.approx((100 - 32) * 5 / 9)  # 100f, not 100c
 
 
+def _run_started_targets(monkeypatch, profile):
+    started = []
+    monkeypatch.setattr(controller, "find_profile", lambda name: profile)
+    monkeypatch.setattr(
+        controller.oven,
+        "run_profile",
+        lambda p, startat=0, allow_seek=True: started.append(p.get_target_temperature(3600)),
+    )
+    monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
+    return started
+
+
+def test_start_run_treats_capital_c_tag_as_celsius(monkeypatch):
+    # "C" used to fail the != "c" test and run a 1000 C profile at 538 C
+    started = _run_started_targets(
+        monkeypatch, {"name": "p", "temp_units": "C", "data": [[0, 20], [3600, 1000]]}
+    )
+    assert controller.start_run("p") is True
+    assert started[0] == pytest.approx(1000)
+
+
+def test_start_run_treats_capital_f_tag_as_fahrenheit(monkeypatch):
+    started = _run_started_targets(
+        monkeypatch, {"name": "p", "temp_units": "F", "data": [[0, 70], [3600, 1832]]}
+    )
+    assert controller.start_run("p") is True
+    assert started[0] == pytest.approx(1000)
+
+
+def test_start_run_refuses_unknown_temp_units(monkeypatch):
+    started = _run_started_targets(
+        monkeypatch, {"name": "p", "temp_units": "kelvin", "data": [[0, 20], [3600, 1000]]}
+    )
+    assert controller.start_run("p") is False
+    assert started == []
+
+
 def test_start_run_keeps_celsius_profile_untouched(monkeypatch):
     started = []
 
@@ -1474,6 +1578,21 @@ def test_import_profile_keeps_tagged_celsius(monkeypatch, tmp_path):
     saved = json.loads(open(filepath).read())
     assert saved["temp_units"] == "c"
     assert saved["data"] == [[0, 20]]
+
+
+def test_import_profile_treats_capital_c_tag_as_celsius(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    profile = {"name": "glass-fuse", "temp_units": "C", "data": [[0, 20], [60, 1000]]}
+    saved = json.loads(open(controller.import_profile(profile)).read())
+    assert saved["temp_units"] == "c"
+    assert saved["data"] == [[0, 20], [60, 1000]]
+
+
+def test_import_profile_rejects_unknown_temp_units(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    with pytest.raises(ValueError):
+        controller.import_profile({"name": "odd", "temp_units": "kelvin", "data": [[0, 20]]})
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_import_profile_rejects_bad_name(monkeypatch, tmp_path):
