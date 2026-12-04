@@ -900,6 +900,51 @@ def test_restart_prefers_embedded_profile_data(tmp_path, monkeypatch):
     assert oven.profile.name == "t"
 
 
+def test_restart_converts_legacy_fahrenheit_profile_file(tmp_path, monkeypatch):
+    """a profile file with no temp_units tag is Fahrenheit (as in
+    start_run). the resume fallback used to load it unconverted, so a
+    1832 F target ran as 1832 C."""
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "legacy", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "legacy.json", "w") as f:
+        json.dump({"name": "legacy", "data": [[0, 70], [3600, 1832]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[0][1] == pytest.approx((70 - 32) * 5 / 9)
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+@pytest.mark.parametrize("tag", ["c", "C"])
+def test_restart_keeps_celsius_profile_file(tmp_path, monkeypatch, tag):
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "metric", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "metric.json", "w") as f:
+        json.dump({"name": "metric", "temp_units": tag, "data": [[0, 20], [3600, 1000]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+def test_restart_does_not_resume_profile_file_with_unknown_units(tmp_path, monkeypatch):
+    """an unrecognised temp_units tag is never guessed at: the profile is
+    skipped, so the oven stays idle and the resume file is preserved."""
+    oven, state_file = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "odd", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "odd.json", "w") as f:
+        json.dump({"name": "odd", "temp_units": "kelvin", "data": [[0, 20], [3600, 1000]]}, f)
+    with pytest.raises(RestartRetry):
+        oven.automatic_restart()
+    assert oven.state == "IDLE"
+    assert json.loads(state_file.read_text())["state"] == "RUNNING"
+
+
 def test_restart_matches_profile_by_name_not_filename(tmp_path, monkeypatch):
     """a stored profile renamed on disk still resumes: lookup matches
     the internal name, never "<name>.json"."""
