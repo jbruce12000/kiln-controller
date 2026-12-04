@@ -1822,7 +1822,9 @@ def real_oven(monkeypatch):
     sensor = types.SimpleNamespace(temperature=lambda: 20, status=None)
     real.board = types.SimpleNamespace(temp_sensor=sensor)
     monkeypatch.setattr(controller, "oven", real)
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [60, 200]]}
+    )
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
     emitted = []
     monkeypatch.setattr(
@@ -2147,7 +2149,7 @@ def test_handle_control_run_rejected_while_running(real_oven, monkeypatch, caplo
     seq = real_oven.run_sequence
     recorded = []
     ws = FakeWebSocket(
-        [json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200]]}})]
+        [json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200], [60, 200]]}})]
     )
     monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: recorded.append(profile))
