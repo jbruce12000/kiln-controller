@@ -11,6 +11,7 @@ import json
 import datetime
 import tarfile
 import io
+import itertools
 import re
 import base64
 import sqlite3
@@ -917,22 +918,33 @@ def _db_row_to_csv_row(row, firing, step):
     }
 
 
-def _db_firing_to_csv(firing, rows, step):
-    """render one db firing as csv text with FIRING_CSV_COLUMNS."""
+def _db_firing_to_csv(firing, rows, step, progress=None):
+    """render one db firing as csv text with FIRING_CSV_COLUMNS. rows
+    may be any iterable, including a live db cursor. progress, when
+    given, is called every CSV_PROGRESS_ROWS rows."""
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(FIRING_CSV_COLUMNS)
-    for row in rows:
+    for count, row in enumerate(rows, 1):
         csv_row = _db_row_to_csv_row(row, firing, step)
         writer.writerow([csv_row.get(col, "") for col in FIRING_CSV_COLUMNS])
+        if progress is not None and count % CSV_PROGRESS_ROWS == 0:
+            progress()
     return out.getvalue()
 
 
 # csv worker jobs: the request greenlet spawns one daemon thread per
 # download and yields (gevent.sleep) until it finishes, so the gevent
 # hub stays responsive to other clients while a large firing renders.
-DB_CSV_TIMEOUT = 30.0  # seconds a download waits for its worker
+# a download waits while its worker keeps making progress. it gives up
+# after DB_CSV_TIMEOUT seconds without progress (a stuck worker), or
+# after DB_CSV_MAX_WAIT seconds in all. the work is proportional to the
+# firing's length and the old fixed 30 s limit was not enough on the
+# kiln's single core 700 MHz pi: 26k rows took about 35 s there.
+DB_CSV_TIMEOUT = 30.0  # seconds without progress before a download gives up
+DB_CSV_MAX_WAIT = 900.0  # hard cap on one download, however much progress
 DB_CSV_POLL = 0.05  # seconds between completion checks
+CSV_PROGRESS_ROWS = 500  # the worker reports progress every this many rows
 _csv_jobs_lock = threading.Lock()
 _csv_jobs = {}
 _csv_job_next = [0]
@@ -950,6 +962,7 @@ def _start_csv_build(firing_id):
             "filename": None,
             "error": None,
             "status": None,
+            "progress": time.monotonic(),
         }
     thread = threading.Thread(
         target=_build_csv_job,
@@ -984,27 +997,31 @@ def _build_csv_job(job_id, firing_id):
                 if frow is None:
                     result.update(error="firing not found", status=404)
                 else:
-                    rows = db._con.execute(
+                    cursor = db._con.execute(
                         "SELECT t, runtime, temp, target, heat,"
                         " err, pid, p, i, d, out"
                         " FROM samples WHERE firing_id = ?"
                         " ORDER BY id",
                         (frow[0],),
-                    ).fetchall()
-                    if not rows:
+                    )
+                    first = cursor.fetchone()
+                    if first is None:
                         result.update(error="no samples found for this firing", status=404)
                     else:
+                        rows = itertools.chain([first], cursor)
                         firing = {
                             "id": frow[0],
                             "profile": frow[1],
                             "totaltime": frow[2],
                             "start": "",
                         }
-                        first_t = rows[0][0]
+                        first_t = first[0]
                         if first_t:
                             firing["start"] = _wall_to_stamp(first_t)
                         result.update(
-                            csv=_db_firing_to_csv(firing, rows, step),
+                            csv=_db_firing_to_csv(
+                                firing, rows, step, lambda: _touch_csv_job(job_id)
+                            ),
                             filename=_firing_filename(firing),
                             error=None,
                             status=200,
@@ -1020,22 +1037,38 @@ def _build_csv_job(job_id, firing_id):
             stored.update(result)
 
 
-def _wait_csv_job(job_id, timeout=DB_CSV_TIMEOUT):
+def _touch_csv_job(job_id):
+    """worker side: record that the job is still making progress."""
+    with _csv_jobs_lock:
+        job = _csv_jobs.get(job_id)
+        if job is not None:
+            job["progress"] = time.monotonic()
+
+
+def _wait_csv_job(job_id, timeout=None, max_wait=None):
     """yield (gevent.sleep, never block the hub) until the worker
-    marks the job done. returns the job dict, or None on timeout."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    marks the job done. returns the job dict, or None when the worker
+    has made no progress for timeout seconds or the wait has lasted
+    max_wait seconds. the defaults are read at call time."""
+    if timeout is None:
+        timeout = DB_CSV_TIMEOUT
+    if max_wait is None:
+        max_wait = DB_CSV_MAX_WAIT
+    started = time.monotonic()
+    while True:
+        now = time.monotonic()
         with _csv_jobs_lock:
             job = _csv_jobs.get(job_id)
-            done = bool(job and job.get("done"))
             snapshot = dict(job) if job else None
-        if done:
+        if snapshot and snapshot.get("done"):
             return snapshot
+        last_progress = snapshot.get("progress", started) if snapshot else started
+        if now - last_progress > timeout or now - started > max_wait:
+            return None
         # yield to the hub instead of blocking it: gevent is not
         # monkey-patched here, so a plain join/sleep would stall
         # every other request.
         gevent.sleep(DB_CSV_POLL)
-    return None
 
 
 @app.get("/api/firings")
