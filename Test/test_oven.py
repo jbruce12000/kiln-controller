@@ -11,6 +11,7 @@ import pytest
 from lib.oven import (
     DupFilter,
     Duplogger,
+    END_COMPLETED,
     Max31855_Error,
     Max31856_Error,
     Oven,
@@ -396,6 +397,35 @@ def test_get_state():
         assert key in state
 
 
+def test_abort_run_records_why_each_run_ended(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason="too many thermocouple errors")
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    assert oven.end_reasons == {1: "too many thermocouple errors", 2: END_COMPLETED}
+
+
+def test_abort_run_while_idle_does_not_overwrite_the_end_reason(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    oven.abort_run()  # a stop pressed while idle
+    assert oven.end_reasons == {1: END_COMPLETED}
+
+
+def test_end_reasons_keep_only_recent_runs(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    for _ in range(30):
+        oven.run_profile(get_profile(), startat=0, allow_seek=False)
+        oven.abort_run(reason=END_COMPLETED)
+    assert len(oven.end_reasons) == 20
+    assert 30 in oven.end_reasons and 1 not in oven.end_reasons
+
+
 def test_get_state_reports_duty_cycle_read_errors():
     oven = Oven()
     oven.board = FakeBoard(250)
@@ -744,6 +774,18 @@ def test_state_file_is_old(tmp_path, monkeypatch):
     assert oven.state_file_is_old() is False
 
 
+def test_state_file_is_old_when_mtime_is_in_the_future(tmp_path, monkeypatch):
+    """a Pi with no real-time clock can boot on a time before the state
+    file was written. a negative age must not pass for a fresh file."""
+    monkeypatch.setattr(config, "automatic_restart_state_file", str(tmp_path / "state.json"))
+    oven = Oven()
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"state": "RUNNING"}))
+    ahead = datetime.datetime.now().timestamp() + 3 * 24 * 60 * 60
+    os.utime(state_file, (ahead, ahead))
+    assert oven.state_file_is_old() is True
+
+
 def test_should_i_automatic_restart(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     monkeypatch.setattr(config, "automatic_restart_state_file", str(state_file))
@@ -898,6 +940,51 @@ def test_restart_prefers_embedded_profile_data(tmp_path, monkeypatch):
     assert oven.automatic_restart() is True
     assert oven.state == "RUNNING"
     assert oven.profile.name == "t"
+
+
+def test_restart_converts_legacy_fahrenheit_profile_file(tmp_path, monkeypatch):
+    """a profile file with no temp_units tag is Fahrenheit (as in
+    start_run). the resume fallback used to load it unconverted, so a
+    1832 F target ran as 1832 C."""
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "legacy", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "legacy.json", "w") as f:
+        json.dump({"name": "legacy", "data": [[0, 70], [3600, 1832]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[0][1] == pytest.approx((70 - 32) * 5 / 9)
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+@pytest.mark.parametrize("tag", ["c", "C"])
+def test_restart_keeps_celsius_profile_file(tmp_path, monkeypatch, tag):
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "metric", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "metric.json", "w") as f:
+        json.dump({"name": "metric", "temp_units": tag, "data": [[0, 20], [3600, 1000]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+def test_restart_does_not_resume_profile_file_with_unknown_units(tmp_path, monkeypatch):
+    """an unrecognised temp_units tag is never guessed at: the profile is
+    skipped, so the oven stays idle and the resume file is preserved."""
+    oven, state_file = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "odd", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "odd.json", "w") as f:
+        json.dump({"name": "odd", "temp_units": "kelvin", "data": [[0, 20], [3600, 1000]]}, f)
+    with pytest.raises(RestartRetry):
+        oven.automatic_restart()
+    assert oven.state == "IDLE"
+    assert json.loads(state_file.read_text())["state"] == "RUNNING"
 
 
 def test_restart_matches_profile_by_name_not_filename(tmp_path, monkeypatch):

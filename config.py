@@ -309,6 +309,11 @@ schedule_state_file = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "storage", "schedules.json")
 )
 schedule_poll_interval = 1  # seconds between schedule checks
+# a scheduled run that is overdue by more than this many minutes (the
+# controller was down, or the clock jumped) is skipped and raises the
+# scheduled_run_missed alert instead of starting a firing nobody is
+# expecting. 0 turns the limit off.
+schedule_max_late = 60  # minutes
 # a firing chained after another starts this many seconds after the
 # firing it follows actually ends (not its nominal end, since catch-up
 # can stretch a run past its profile duration).

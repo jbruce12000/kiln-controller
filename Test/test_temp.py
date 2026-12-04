@@ -6,7 +6,10 @@ from lib.temp import (
     delta_to_display,
     display_pidstats,
     display_profile_data,
+    display_scale,
     f_to_c,
+    profile_to_c,
+    profile_units,
     to_c,
     to_display,
 )
@@ -120,3 +123,73 @@ def test_display_pidstats_empty():
 
 def test_display_pidstats_missing_keys():
     assert display_pidstats({"pid": 1}) == {"pid": 1}
+
+
+@pytest.mark.parametrize("value,expected", [("c", "c"), ("C", "c"), ("f", "f"), ("F", "f")])
+def test_display_scale_is_case_insensitive(monkeypatch, value, expected):
+    monkeypatch.setattr(config, "temp_scale", value)
+    assert display_scale() == expected
+
+
+@pytest.mark.parametrize("value", ["k", "", "fahrenheit", "cc", None, 1])
+def test_display_scale_rejects_invalid(monkeypatch, value):
+    monkeypatch.setattr(config, "temp_scale", value)
+    with pytest.raises(ValueError, match="temp_scale"):
+        display_scale()
+
+
+def test_conversions_treat_capital_scale_like_lowercase(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "F")
+    assert to_c(212) == pytest.approx(100)
+    assert to_display(100) == pytest.approx(212)
+    assert delta_to_c(18) == pytest.approx(10)
+    assert delta_to_display(10) == pytest.approx(18)
+
+
+def test_conversions_reject_invalid_scale_instead_of_assuming_celsius(monkeypatch):
+    monkeypatch.setattr(config, "temp_scale", "x")
+    for fn in (to_c, to_display, delta_to_c, delta_to_display):
+        with pytest.raises(ValueError):
+            fn(100)
+
+
+@pytest.mark.parametrize("tag,expected", [("c", "c"), ("C", "c"), ("f", "f"), ("F", "f")])
+def test_profile_units_is_case_insensitive(tag, expected):
+    assert profile_units({"temp_units": tag}) == expected
+
+
+def test_profile_units_missing_tag_is_legacy_fahrenheit():
+    assert profile_units({"name": "x", "data": []}) == "f"
+
+
+@pytest.mark.parametrize("tag", ["k", "", "celsius", None, 1])
+def test_profile_units_rejects_unknown_tag(tag):
+    with pytest.raises(ValueError, match="temp_units"):
+        profile_units({"temp_units": tag})
+
+
+def test_profile_to_c_converts_untagged_fahrenheit():
+    out = profile_to_c({"name": "x", "data": [[0, 32], [60, 212]]})
+    assert out["temp_units"] == "c"
+    assert out["data"] == [(0, pytest.approx(0)), (60, pytest.approx(100))]
+
+
+@pytest.mark.parametrize("tag", ["c", "C"])
+def test_profile_to_c_leaves_celsius_alone(tag):
+    out = profile_to_c({"name": "x", "temp_units": tag, "data": [[0, 20], [60, 1000]]})
+    assert out["temp_units"] == "c"
+    assert out["data"] == [[0, 20], [60, 1000]]
+
+
+@pytest.mark.parametrize("tag", ["f", "F"])
+def test_profile_to_c_converts_fahrenheit_tag(tag):
+    out = profile_to_c({"name": "x", "temp_units": tag, "data": [[0, 212]]})
+    assert out["temp_units"] == "c"
+    assert out["data"][0][1] == pytest.approx(100)
+
+
+def test_profile_to_c_rejects_unknown_tag_without_changing_the_profile():
+    profile = {"name": "x", "temp_units": "k", "data": [[0, 20]]}
+    with pytest.raises(ValueError):
+        profile_to_c(profile)
+    assert profile == {"name": "x", "temp_units": "k", "data": [[0, 20]]}
