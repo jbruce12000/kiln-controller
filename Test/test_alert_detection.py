@@ -409,6 +409,33 @@ def test_temp_implausible_jump_fires_then_rebaselines(fake_clock, no_restart_wri
     assert len([c for c in sink.calls if c[0] == "temp_implausible"]) == 1
 
 
+def test_no_implausible_alert_when_the_first_reading_arrives_after_startup(
+    fake_clock, no_restart_writes
+):
+    """right after a start the real sensor has no reading yet and reports 0.
+    baselining on that made the first real reading of a warm kiln look like
+    a leap from 0 C, and every restart raised a false critical alert."""
+    oven, _, sink = make_oven(temp_c=0)
+    sensor = oven.board.temp_sensor
+    sensor.has_reading = lambda: False
+    oven.check_safety_detectors()  # the sensor has nothing yet, so this is skipped
+    sensor.temp = to_c(300)  # the first real reading: the kiln is simply warm
+    sensor.has_reading = lambda: True
+    oven.check_safety_detectors()
+    oven.check_safety_detectors()
+    assert [c for c in sink.calls if c[0] == "temp_implausible"] == []
+
+
+def test_a_real_leap_after_the_first_reading_still_alerts(fake_clock, no_restart_writes):
+    oven, _, sink = make_oven(temp_c=to_c(300))
+    sensor = oven.board.temp_sensor
+    sensor.has_reading = lambda: True
+    oven.check_safety_detectors()  # baseline from a real reading
+    sensor.temp = to_c(600)
+    oven.check_safety_detectors()
+    assert len([c for c in sink.calls if c[0] == "temp_implausible"]) == 1
+
+
 ########################################################################
 # catch_up_stalled
 ########################################################################
