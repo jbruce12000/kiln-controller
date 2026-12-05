@@ -1753,6 +1753,22 @@ def test_simulated_sensor_is_never_stale():
     assert TempSensorSimulated().seconds_since_good_read() == 0
 
 
+def test_sensor_has_no_reading_until_the_first_good_read():
+    """TempTracker reports 0 while it is empty (so nothing crashes), which
+    is not a temperature. the sensor must be able to say it has none yet."""
+    sensor = make_sensor()
+    sensor.temptracker = TempTracker()
+    assert sensor.temperature() == 0
+    assert not sensor.has_reading()
+    sensor.temptracker.add(76.0)
+    assert sensor.has_reading()
+    assert sensor.temperature() == 76.0
+
+
+def test_simulated_sensor_always_has_a_reading():
+    assert TempSensorSimulated().has_reading()
+
+
 ########################################################################
 # Stale temperature readings abort the run
 ########################################################################
