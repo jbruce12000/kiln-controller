@@ -716,6 +716,16 @@ function setEditMode(on) {
         }
     }
 
+    // show the temperature scale next to the main readouts. every element
+    // with class temp-unit gets the degree sign and the scale letter, so a
+    // reader can tell at a glance whether the page is in C or F.
+    function applyTempUnits()
+    {
+        var unit = '\u00b0' + temp_scale_display;
+        var els = document.querySelectorAll('.temp-unit');
+        for (var i = 0; i < els.length; i++) { els[i].textContent = unit; }
+    }
+
    function adoptProfile(name)
    {
        if (!name) { return; }
@@ -2810,6 +2820,7 @@ function init()
         renderAppVersion(x.version);
 
         if (temp_scale == "c") {temp_scale_display = "C";} else {temp_scale_display = "F";}
+        applyTempUnits();
         var heatRateUnits = $('heat-rate-units');
         if (heatRateUnits) {
             heatRateUnits.innerHTML = '&deg;' + temp_scale_display + '/hr';

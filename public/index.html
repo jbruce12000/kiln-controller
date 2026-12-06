@@ -66,8 +66,8 @@
        <span class="time-left"><span class="info-label">Completes</span>&nbsp;<span class="info-value" id="completes">--</span></span>
       </div>
      <div class="heading-temps">
-      <span class="time-left"><span class="info-label">Set Point</span>&nbsp;<span class="info-value" id="overview_target">--</span></span>
-      <span class="time-left"><span class="info-label">Actual</span>&nbsp;<span class="info-value" id="overview_temp">--</span></span>
+      <span class="time-left"><span class="info-label">Set Point</span>&nbsp;<span class="info-value" id="overview_target">--</span><span class="temp-unit"></span></span>
+      <span class="time-left"><span class="info-label">Actual</span>&nbsp;<span class="info-value" id="overview_temp">--</span><span class="temp-unit"></span></span>
      </div>
     </div>
      <div class="panel-body">
@@ -191,7 +191,7 @@
        </div>
        <div id="tuner_inputs">
        <div class="d-flex align-items-center gap-2 mb-2">
-        <span class="input-group-text">Target Temperature (&deg;F)</span>
+        <span class="input-group-text">Target Temperature (<span class="temp-unit"></span>)</span>
         <input id="tuner_target_temp" type="number" class="form-control form-control-sm" value="400" style="width:6rem" />
        </div>
        <div class="d-flex align-items-center gap-2 mb-2">
@@ -245,11 +245,11 @@
     <div class="stat-box" id="temp-stats">
      <div class="stat-tag">TEMP</div>
      <div class="stat-cell">
-      <div class="stat-top">temp</div>
+      <div class="stat-top">temp <span class="temp-unit"></span></div>
       <div class="stat-bottom" id="temp">--</div>
      </div>
      <div class="stat-cell">
-      <div class="stat-top">target</div>
+      <div class="stat-top">target <span class="temp-unit"></span></div>
       <div class="stat-bottom" id="target">--</div>
      </div>
     </div>
@@ -313,7 +313,7 @@
 
    <div class="charts">
     <div class="chart-panel">
-     <div class="chart-title">Temps</div>
+     <div class="chart-title">Temps (<span class="temp-unit"></span>)</div>
      <div class="chart-body"><canvas id="chart-temps"></canvas></div>
      <div class="window-control">
       <span class="window-label">Window</span>

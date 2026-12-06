@@ -73,6 +73,7 @@ def js():
     context.eval(extract_function(src, "previewPoints"))
     context.eval(extract_function(src, "previewSegmentsHtml"))
     context.eval(extract_function(src, "previewRemoteProfile"))
+    context.eval(extract_function(src, "applyTempUnits"))
     return context
 
 
@@ -1665,3 +1666,76 @@ def test_preview_modal_markup():
         "btn_preview_install",
     ):
         assert 'id="%s"' % id_ in html
+
+
+########################################################################
+# the temperature scale is shown next to the main readouts
+########################################################################
+
+INDEX_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "public", "index.html"))
+
+
+def _fake_unit_elements(js, scale):
+    js.eval(
+        'var temp_scale_display = "%s"; var unit_els = [{textContent: ""}, {textContent: ""}];'
+        "var document = {querySelectorAll: function(sel) {"
+        'return sel === ".temp-unit" ? unit_els : []; }};' % scale
+    )
+
+
+@pytest.mark.parametrize("scale,shown", [("C", "\u00b0C"), ("F", "\u00b0F")])
+def test_apply_temp_units_fills_every_unit_label(js, scale, shown):
+    _fake_unit_elements(js, scale)
+    js.eval("applyTempUnits()")
+    assert json.loads(
+        js.eval("JSON.stringify(unit_els.map(function(e){return e.textContent;}))")
+    ) == [
+        shown,
+        shown,
+    ]
+
+
+def test_apply_temp_units_follows_a_change_of_scale(js):
+    _fake_unit_elements(js, "F")
+    js.eval("applyTempUnits()")
+    js.eval('temp_scale_display = "C"; applyTempUnits()')
+    assert js.eval("unit_els[0].textContent") == "\u00b0C"
+
+
+def _index_html():
+    return open(INDEX_PATH).read()
+
+
+@pytest.mark.parametrize("readout_id", ["overview_target", "overview_temp"])
+def test_overview_readouts_are_followed_by_a_unit_label(readout_id):
+    html = _index_html()
+    m = re.search(r'id="%s">--</span>(.{0,60})' % readout_id, html)
+    assert m, "readout %s not found" % readout_id
+    assert 'class="temp-unit"' in m.group(1)
+
+
+def test_temp_stat_box_labels_carry_a_unit():
+    html = _index_html()
+    box = html[html.index('id="temp-stats"') : html.index('id="error-stats"')]
+    assert box.count('class="temp-unit"') == 2
+
+
+def test_tuner_target_label_does_not_hard_code_fahrenheit():
+    html = _index_html()
+    m = re.search(r"Target Temperature \((.{0,40}?)\)</span>", html)
+    assert m, "tuner target label not found"
+    assert "F" not in m.group(1)
+    assert 'class="temp-unit"' in m.group(1)
+
+
+def test_config_message_applies_the_units_after_the_scale_is_known():
+    src = open(JS_PATH).read()
+    handler = src[src.index("ws_config.onmessage") :]
+    assert handler.index("temp_scale_display = ") < handler.index("applyTempUnits()")
+
+
+def test_temps_chart_title_carries_a_unit():
+    html = _index_html()
+    m = re.search(r'<div class="chart-title">Temps(.{0,60}?)</div>', html)
+    assert m, "Temps chart title not found"
+    assert 'class="temp-unit"' in m.group(1)
