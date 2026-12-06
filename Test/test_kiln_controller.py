@@ -118,7 +118,9 @@ def test_api_dump_returns_targz(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "automatic_restart_state_file", str(state_file))
     profiles_dir = tmp_path / "profiles"
     profiles_dir.mkdir()
-    (profiles_dir / "cone-05.json").write_text(json.dumps({"name": "cone-05", "data": [[0, 200]]}))
+    (profiles_dir / "cone-05.json").write_text(
+        json.dumps({"name": "cone-05", "data": [[0, 200], [3600, 200]]})
+    )
     (profiles_dir / "bisque.json").write_text(json.dumps({"name": "bisque", "data": [[0, 100]]}))
     monkeypatch.setattr(controller, "profile_path", str(profiles_dir))
     db_path = tmp_path / "firings.db"
@@ -148,7 +150,7 @@ def test_api_dump_returns_targz(monkeypatch, tmp_path):
     assert "INFO oven: temp=100" in tar.extractfile("kiln.logs").read().decode()
     assert '{"state": "RUNNING"}' in tar.extractfile("state.json").read().decode()
     profile = json.loads(tar.extractfile("profiles/cone-05.json").read().decode())
-    assert profile == {"name": "cone-05", "data": [[0, 200]]}
+    assert profile == {"name": "cone-05", "data": [[0, 200], [3600, 200]]}
     # config.py must be the real repo config
     assert "emergency_shutoff_temp" in tar.extractfile("config.py").read().decode()
     # firings.db must be a queryable sqlite copy of the firing db
@@ -755,7 +757,7 @@ def test_normalize_temp_units(monkeypatch):
     monkeypatch.setattr(config, "temp_scale", "f")
     profiles = [
         {"name": "a", "temp_units": "c", "data": [[0, 0], [100, 100]]},
-        {"name": "b", "data": [[0, 200]]},
+        {"name": "b", "data": [[0, 200], [3600, 200]]},
     ]
     out = controller.normalize_temp_units(profiles)
     assert out[0]["temp_units"] == "f"
@@ -847,7 +849,9 @@ def test_get_profiles_sorted_by_name(tmp_path, monkeypatch):
 
 def test_find_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(controller, "profile_path", str(tmp_path))
-    (tmp_path / "test-fast.json").write_text(json.dumps({"name": "test-fast", "data": [[0, 200]]}))
+    (tmp_path / "test-fast.json").write_text(
+        json.dumps({"name": "test-fast", "data": [[0, 200], [3600, 200]]})
+    )
 
     profile = controller.find_profile("test-fast")
     assert profile["name"] == "test-fast"
@@ -944,7 +948,7 @@ def test_save_profile_rejects_unsafe_names(tmp_path, monkeypatch, bad):
     """profile names become filenames; a crafted name must not be able to
     write outside the profiles directory"""
     monkeypatch.setattr(controller, "profile_path", str(tmp_path))
-    assert controller.save_profile({"name": bad, "data": [[0, 200]]}) is False
+    assert controller.save_profile({"name": bad, "data": [[0, 200], [3600, 200]]}) is False
     assert list(tmp_path.iterdir()) == []
 
 
@@ -1082,7 +1086,9 @@ def test_fire_scheduled_run_idle(monkeypatch):
     def fake_run_profile(profile, startat=0, allow_seek=True):
         calls.append((profile.name, startat, allow_seek))
 
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "state", "IDLE")
     monkeypatch.setattr(controller.oven, "run_profile", fake_run_profile)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
@@ -1112,7 +1118,9 @@ def test_fire_scheduled_run_with_startat(monkeypatch):
     def fake_run_profile(profile, startat=0, allow_seek=True):
         calls.append((profile.name, startat, allow_seek))
 
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "state", "IDLE")
     monkeypatch.setattr(controller.oven, "run_profile", fake_run_profile)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
@@ -1174,7 +1182,9 @@ def test_fire_scheduled_run_chained_waits_for_actual_end(monkeypatch):
     # a chained firing must wait for the firing it follows to really end
     # (catch-up can stretch a run past its nominal duration), so it stays
     # quiet while the oven is busy even after its estimated start_time.
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
     monkeypatch.setattr(controller.oven, "ended_run_sequence", 2)
     monkeypatch.setattr(controller.oven, "idle_since", time.time() - 5)
@@ -1207,7 +1217,9 @@ def test_fire_scheduled_run_chained_waits_for_actual_end(monkeypatch):
 
 def test_fire_scheduled_run_chained_after_schedule(monkeypatch, scheduler):
     # chained after a scheduled run: waits until that schedule has fired.
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "state", "IDLE")
     monkeypatch.setattr(controller.oven, "idle_since", time.time() - 120)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
@@ -1544,7 +1556,9 @@ def test_save_profile_invalidates_remote_installed_state(monkeypatch, tmp_path):
     data = controller.list_remote_profiles(force=True)
     assert next(p for p in data["profiles"] if p["name"] == "slumped-plate")["installed"] is False
 
-    controller.save_profile({"name": "slumped-plate", "data": [[0, 20]], "temp_units": "c"})
+    controller.save_profile(
+        {"name": "slumped-plate", "data": [[0, 20], [60, 20]], "temp_units": "c"}
+    )
     assert controller._remote_cache["data"] is None
 
     data = controller.list_remote_profiles(force=True)
@@ -1573,11 +1587,11 @@ def test_import_profile_converts_legacy_fahrenheit(monkeypatch, tmp_path):
 
 def test_import_profile_keeps_tagged_celsius(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "profile_path", str(tmp_path))
-    profile = {"name": "glass-fuse", "temp_units": "c", "data": [[0, 20]]}
+    profile = {"name": "glass-fuse", "temp_units": "c", "data": [[0, 20], [60, 20]]}
     filepath = controller.import_profile(profile)
     saved = json.loads(open(filepath).read())
     assert saved["temp_units"] == "c"
-    assert saved["data"] == [[0, 20]]
+    assert saved["data"] == [[0, 20], [60, 20]]
 
 
 def test_import_profile_treats_capital_c_tag_as_celsius(monkeypatch, tmp_path):
@@ -1788,7 +1802,9 @@ def test_handle_api_run_success(monkeypatch):
     def fake_run_profile(profile, startat=0, allow_seek=True):
         calls.append(profile.name)
 
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "run_profile", fake_run_profile)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
 
@@ -1806,7 +1822,9 @@ def real_oven(monkeypatch):
     sensor = types.SimpleNamespace(temperature=lambda: 20, status=None)
     real.board = types.SimpleNamespace(temp_sensor=sensor)
     monkeypatch.setattr(controller, "oven", real)
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [60, 200]]}
+    )
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
     emitted = []
     monkeypatch.setattr(
@@ -2100,7 +2118,9 @@ def test_start_run_with_startat_does_not_seek(monkeypatch):
     def fake_run_profile(profile, startat=0, allow_seek=True):
         calls.append((startat, allow_seek))
 
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "run_profile", fake_run_profile)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
 
@@ -2114,7 +2134,9 @@ def test_handle_api_run_with_startat(monkeypatch):
     def fake_run_profile(profile, startat=0, allow_seek=True):
         calls.append((startat, allow_seek))
 
-    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 200]]})
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 200], [3600, 200]]}
+    )
     monkeypatch.setattr(controller.oven, "run_profile", fake_run_profile)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
 
@@ -2193,7 +2215,9 @@ class FakeWebSocket:
 def test_handle_control_run_and_stop(monkeypatch):
     ws = FakeWebSocket(
         [
-            json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200]]}}),
+            json.dumps(
+                {"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200], [3600, 200]]}}
+            ),
             json.dumps({"cmd": "STOP"}),
         ]
     )
@@ -2216,7 +2240,7 @@ def test_handle_control_run_rejected_while_running(real_oven, monkeypatch, caplo
     seq = real_oven.run_sequence
     recorded = []
     ws = FakeWebSocket(
-        [json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200]]}})]
+        [json.dumps({"cmd": "RUN", "profile": {"name": "cone-05", "data": [[0, 200], [60, 200]]}})]
     )
     monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: recorded.append(profile))
@@ -2282,7 +2306,9 @@ def test_handle_storage_get_and_put(monkeypatch, tmp_path):
     ws = FakeWebSocket(
         [
             "GET",
-            json.dumps({"cmd": "PUT", "profile": {"name": "cone-06", "data": [[0, 32]]}}),
+            json.dumps(
+                {"cmd": "PUT", "profile": {"name": "cone-06", "data": [[0, 32], [60, 100]]}}
+            ),
         ]
     )
     monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
@@ -2531,7 +2557,7 @@ def test_handle_storage_put_invalid_name_reports_error(monkeypatch, tmp_path):
 def test_handle_storage_put_valid_name_ok(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "profile_path", str(tmp_path))
     ws = FakeWebSocket(
-        [json.dumps({"cmd": "PUT", "profile": {"name": "fine-name", "data": [[0, 32]]}})]
+        [json.dumps({"cmd": "PUT", "profile": {"name": "fine-name", "data": [[0, 32], [60, 100]]}})]
     )
     monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
     monkeypatch.setattr(controller.time, "sleep", lambda secs: None)
@@ -2832,3 +2858,301 @@ def test_api_profiles_remote_preview_invalid_profile(monkeypatch):
     status, body = get_path("/api/profiles/remote/preview", "path=pottery%2Fx.json")
     assert status == "400 Bad Request"
     assert "invalid profile" in body["error"]
+
+
+########################################################################
+# profile validation (import, save, run) and robust listing
+########################################################################
+
+NAN = float("nan")
+INF = float("inf")
+
+# (id, data) pairs that must never be stored or run. config.temp_scale is
+# "f" in the test config, so untagged data is read as fahrenheit and
+# 9000 is far above the emergency shutoff in either scale.
+HOSTILE_DATA = [
+    ("strings", [["0", "20"], ["60", "1000"]]),
+    ("nan-temp", [[0, 100], [60, NAN]]),
+    ("nan-time", [[0, 100], [NAN, 200]]),
+    ("inf-temp", [[0, 100], [60, INF]]),
+    ("neg-inf-temp", [[0, 100], [60, -INF]]),
+    ("inf-time", [[0, 100], [INF, 200]]),
+    ("triples", [[0, 100, 5], [60, 200, 5]]),
+    ("singletons", [[0], [60]]),
+    ("not-pairs", [5, 6]),
+    ("one-point", [[0, 100]]),
+    ("no-points", []),
+    ("negative-time", [[-60, 100], [60, 200]]),
+    ("unsorted-times", [[0, 100], [600, 200], [300, 300]]),
+    ("9000-degrees", [[0, 100], [3600, 9000]]),
+    ("boolean-temp", [[0, 100], [60, True]]),
+    ("boolean-time", [[False, 100], [60, 200]]),
+    ("null-temp", [[0, 100], [60, None]]),
+    ("huge-int", [[0, 100], [60, 10**400]]),
+    ("data-is-string", "0,20;60,1000"),
+    ("data-is-dict", {"0": 20}),
+    ("data-is-none", None),
+]
+HOSTILE_IDS = [case[0] for case in HOSTILE_DATA]
+
+
+def celsius_error(data):
+    """validate data that is already in celsius: shape, then range"""
+    return controller.profile_shape_error(data) or controller.profile_range_error(data)
+
+
+@pytest.fixture(params=HOSTILE_DATA, ids=HOSTILE_IDS)
+def hostile_data(request):
+    return request.param[1]
+
+
+def test_profile_error_accepts_valid_profiles():
+    assert celsius_error([[0, 20], [3600, 100]]) is None
+    # equal times are non-decreasing: a hold written as two points
+    assert celsius_error([[0, 20], [0, 100], [60, 100]]) is None
+    # tuples, floats and the exact emergency limit are fine
+    limit = controller.to_c(config.emergency_shutoff_temp)
+    assert celsius_error([(0.0, 20.5), (60.5, limit)]) is None
+
+
+def test_profile_error_names_the_problem():
+    assert "at least 2" in celsius_error([[0, 100]])
+    assert "point 2" in celsius_error([[0, 100], [60, "hot"]])
+    assert "negative" in celsius_error([[-1, 100], [60, 100]])
+    assert "earlier" in celsius_error([[0, 100], [60, 100], [30, 100]])
+    assert "emergency" in celsius_error([[0, 100], [60, 9000]])
+
+
+def test_profile_error_hostile(hostile_data):
+    assert isinstance(celsius_error(hostile_data), str)
+
+
+def test_profile_error_checks_celsius_after_conversion():
+    # 1500 is above the 1240 C limit as celsius data but a normal
+    # fahrenheit schedule temperature once converted
+    assert celsius_error([[0, 20], [60, 1500]]) is not None
+    f_data = [[0, 70], [60, 1500]]
+    assert celsius_error(controller.convert_to_c({"data": f_data})["data"]) is None
+
+
+# import_profile
+
+
+def test_import_profile_rejects_hostile_data(monkeypatch, tmp_path, hostile_data):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    for units in ({}, {"temp_units": "c"}):
+        profile = {"name": "evil", "data": hostile_data, **units}
+        with pytest.raises(ValueError):
+            controller.import_profile(profile)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_import_profile_rejects_over_limit_after_conversion(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    # 2300 F is 1260 C, above the 2264 F emergency shutoff
+    with pytest.raises(ValueError, match="emergency"):
+        controller.import_profile({"name": "hot", "data": [[0, 70], [3600, 2300]]})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_import_profile_accepts_shipped_profiles(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    shipped = os.path.join(os.path.dirname(__file__), "..", "storage", "profiles")
+    names = sorted(os.listdir(shipped))
+    assert names
+    for filename in names:
+        with open(os.path.join(shipped, filename)) as f:
+            controller.import_profile(json.load(f))
+
+
+# save_profile and the /storage PUT
+
+
+def test_save_profile_rejects_hostile_data(monkeypatch, tmp_path, hostile_data):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    assert controller.save_profile({"name": "evil", "data": hostile_data}) is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_profile_rejects_missing_data(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    assert controller.save_profile({"name": "evil"}) is False
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("scale", ["f", "c"])
+def test_save_profile_limit_uses_display_scale(monkeypatch, tmp_path, scale):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    monkeypatch.setattr(config, "temp_scale", scale)
+    monkeypatch.setattr(config, "emergency_shutoff_temp", 2264 if scale == "f" else 1240)
+    # 1500 is over the limit in celsius, a normal schedule in fahrenheit
+    assert controller.save_profile({"name": "mid", "data": [[0, 70], [60, 1500]]}) is (scale == "f")
+    over = 2300 if scale == "f" else 1260
+    assert controller.save_profile({"name": "over", "data": [[0, 70], [60, over]]}) is False
+    assert not (tmp_path / "over.json").exists()
+
+
+def test_handle_storage_put_hostile_reports_error_and_stays_alive(
+    monkeypatch, tmp_path, hostile_data
+):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    ws = FakeWebSocket(
+        [
+            json.dumps({"cmd": "PUT", "profile": {"name": "evil", "data": hostile_data}}),
+            "GET",
+        ]
+    )
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    controller.handle_storage()
+    reply = json.loads(ws.sent[0])
+    assert reply["resp"] == "FAIL"
+    assert reply["error"]
+    assert json.loads(ws.sent[1]) == []  # the loop survived and lists nothing
+    assert list(tmp_path.iterdir()) == []
+
+
+# running: /control RUN, start_run and the /api run command
+
+
+def test_handle_control_run_refuses_hostile_profiles(monkeypatch, hostile_data):
+    ws = FakeWebSocket(
+        [
+            json.dumps({"cmd": "RUN", "profile": {"name": "evil", "data": hostile_data}}),
+            json.dumps({"cmd": "STOP"}),
+        ]
+    )
+    runs = []
+    stops = []
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    monkeypatch.setattr(controller.oven, "run_profile", lambda profile: runs.append(profile.name))
+    monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: runs.append("recorded"))
+    monkeypatch.setattr(controller.oven, "abort_run", lambda: stops.append(True))
+
+    controller.handle_control()
+
+    assert runs == []
+    assert stops == [True]  # the loop survived and kept serving commands
+
+
+def test_handle_control_run_refuses_over_limit_after_conversion(monkeypatch):
+    ws = FakeWebSocket(
+        [json.dumps({"cmd": "RUN", "profile": {"name": "hot", "data": [[0, 70], [60, 2300]]}})]
+    )
+    runs = []
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    monkeypatch.setattr(controller.oven, "run_profile", lambda profile: runs.append(profile.name))
+    controller.handle_control()
+    assert runs == []
+
+
+def test_start_run_refuses_hostile_profiles(monkeypatch, hostile_data):
+    runs = []
+    for units in ({}, {"temp_units": "c"}):
+        monkeypatch.setattr(
+            controller, "find_profile", lambda name: {"name": name, "data": hostile_data, **units}
+        )
+        monkeypatch.setattr(controller.oven, "run_profile", lambda *a, **k: runs.append(a))
+        monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: runs.append(profile))
+        with pytest.raises(ValueError):
+            controller.start_run("evil")
+    assert runs == []
+
+
+def test_handle_api_run_refuses_invalid_profile(monkeypatch):
+    runs = []
+    monkeypatch.setattr(
+        controller, "find_profile", lambda name: {"name": name, "data": [[0, 100], [60, 9000]]}
+    )
+    monkeypatch.setattr(controller.oven, "run_profile", lambda *a, **k: runs.append(a))
+    resp = api_call({"cmd": "run", "profile": "evil"}, monkeypatch)
+    assert resp["success"] is False
+    assert "emergency" in resp["error"]
+    assert runs == []
+
+
+def test_fire_scheduled_run_refuses_invalid_profile(monkeypatch):
+    runs = []
+    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name, "data": [[0, 1]]})
+    monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "run_profile", lambda *a, **k: runs.append(a))
+    assert controller.fire_scheduled_run({"id": "abc", "profile": "evil", "startat": 0}) is False
+    assert runs == []
+
+
+def test_start_run_accepts_shipped_profiles(monkeypatch):
+    shipped = os.path.join(os.path.dirname(__file__), "..", "storage", "profiles")
+    runs = []
+    monkeypatch.setattr(controller.oven, "run_profile", lambda profile, **k: runs.append(profile))
+    monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
+    monkeypatch.setattr(controller, "profile_path", shipped)
+    names = [f[:-5] for f in sorted(os.listdir(shipped)) if f.endswith(".json")]
+    assert names
+    for name in names:
+        assert controller.start_run(name) is True
+    assert len(runs) == len(names)
+
+
+# get_profiles survives malformed files
+
+
+MALFORMED_FILES = {
+    "strings": {"name": "strings", "data": [["0", "20"], ["60", "1000"]]},
+    "triples": {"name": "triples", "temp_units": "c", "data": [[0, 20, 1], [60, 100, 1]]},
+    "null-temp": {"name": "null-temp", "temp_units": "c", "data": [[0, 20], [60, None]]},
+    "data-string": {"name": "data-string", "temp_units": "c", "data": "abc"},
+    "data-missing": {"name": "data-missing", "temp_units": "c"},
+    "number-name": {"name": 5, "data": [[0, 20], [60, 100]]},
+    "null-name": {"name": None, "data": [[0, 20], [60, 100]]},
+    "odd-units": {"name": "odd-units", "temp_units": ["c"], "data": [[0, 20], [60, 100]]},
+}
+
+
+@pytest.mark.parametrize("scale", ["f", "c"])
+@pytest.mark.parametrize("bad", sorted(MALFORMED_FILES))
+def test_get_profiles_survives_one_malformed_file(monkeypatch, tmp_path, scale, bad):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    monkeypatch.setattr(config, "temp_scale", scale)
+    (tmp_path / "good.json").write_text(
+        json.dumps({"name": "good", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "bad.json").write_text(json.dumps(MALFORMED_FILES[bad]))
+
+    profiles = json.loads(controller.get_profiles())  # must not raise
+
+    assert "good" in [p["name"] for p in profiles]
+
+
+def test_get_profiles_skips_unconvertible_profile_with_a_log(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    (tmp_path / "a.json").write_text(
+        json.dumps({"name": "a", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "b.json").write_text(
+        json.dumps({"name": "b", "temp_units": "c", "data": [[0, "x"], [100, 100]]})
+    )
+    (tmp_path / "c.json").write_text(
+        json.dumps({"name": "c", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+
+    with caplog.at_level("ERROR"):
+        profiles = json.loads(controller.get_profiles())
+
+    assert [p["name"] for p in profiles] == ["a", "c"]
+    assert "b.json" in caplog.text
+    # the good ones were still converted to the display scale
+    assert profiles[0]["data"] == [[0, 32.0], [100, 212.0]]
+
+
+def test_handle_storage_get_survives_malformed_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(controller, "profile_path", str(tmp_path))
+    (tmp_path / "good.json").write_text(
+        json.dumps({"name": "good", "temp_units": "c", "data": [[0, 0], [100, 100]]})
+    )
+    (tmp_path / "bad.json").write_text(
+        json.dumps({"name": "bad", "temp_units": "c", "data": [[0, "x"], [100, 100]]})
+    )
+    ws = FakeWebSocket(["GET", "GET"])
+    monkeypatch.setattr(controller, "get_websocket_from_request", lambda: ws)
+    controller.handle_storage()
+    assert [p["name"] for p in json.loads(ws.sent[0])] == ["good"]
+    assert [p["name"] for p in json.loads(ws.sent[1])] == ["good"]  # still serving
