@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import config
+from lib.temp import display_scale
 from digitalio import DigitalInOut
 import time
 import datetime
@@ -66,7 +67,7 @@ while True:
     try:
         temp = sensor.temperature
         scale = "C"
-        if config.temp_scale == "f":
+        if display_scale() == "f":
             temp = temp * (9 / 5) + 32
             scale = "F"
         print("%s %0.2f%s" % (datetime.datetime.now(), temp, scale))

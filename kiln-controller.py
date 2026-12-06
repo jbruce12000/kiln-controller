@@ -8,13 +8,16 @@ import sys
 import csv
 import logging
 import json
+import math
 import datetime
 import tarfile
 import io
+import itertools
 import re
 import base64
 import sqlite3
 import subprocess
+import ast
 import importlib
 import tempfile
 import threading
@@ -40,11 +43,18 @@ script_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, script_dir + "/lib/")
 profile_path = config.kiln_profiles_directory
 
-from temp import f_to_c, c_to_f, to_c
-from oven import SimulatedOven, RealOven, Profile, OvenBusyError
+from temp import f_to_c, c_to_f, to_c, to_display, display_scale, profile_to_c, profile_units
+
+# refuse to start on a temp_scale that is neither c nor f: every setting in
+# config.py is read in that scale, so a wrong guess loosens the safety limits.
+try:
+    display_scale()
+except ValueError as e:
+    sys.exit("config.py: %s" % e)
+from oven import SimulatedOven, RealOven, Profile, OvenBusyError, END_COMPLETED
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
-from tuner import Tuner, DEFAULT_METHOD
+from tuner import Tuner, DEFAULT_METHOD, ZN_TABLES, check_target
 from alerts import (
     AlertStore,
     AlertManager,
@@ -129,11 +139,14 @@ def handle_api():
             startat = bottle.request.json["startat"]
 
         try:
-            if not start_run(wanted, startat):
-                return {"success": False, "error": "profile %s not found" % wanted}
+            started = start_run(wanted, startat)
         except OvenBusyError as e:
             log.error("api run of profile %s rejected: %s" % (wanted, e))
             return {"success": False, "error": str(e)}
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        if not started:
+            return {"success": False, "error": "profile %s not found" % wanted}
 
     # schedule a kiln run for a future date and time
     if bottle.request.json["cmd"] == "schedule":
@@ -917,22 +930,33 @@ def _db_row_to_csv_row(row, firing, step):
     }
 
 
-def _db_firing_to_csv(firing, rows, step):
-    """render one db firing as csv text with FIRING_CSV_COLUMNS."""
+def _db_firing_to_csv(firing, rows, step, progress=None):
+    """render one db firing as csv text with FIRING_CSV_COLUMNS. rows
+    may be any iterable, including a live db cursor. progress, when
+    given, is called every CSV_PROGRESS_ROWS rows."""
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(FIRING_CSV_COLUMNS)
-    for row in rows:
+    for count, row in enumerate(rows, 1):
         csv_row = _db_row_to_csv_row(row, firing, step)
         writer.writerow([csv_row.get(col, "") for col in FIRING_CSV_COLUMNS])
+        if progress is not None and count % CSV_PROGRESS_ROWS == 0:
+            progress()
     return out.getvalue()
 
 
 # csv worker jobs: the request greenlet spawns one daemon thread per
 # download and yields (gevent.sleep) until it finishes, so the gevent
 # hub stays responsive to other clients while a large firing renders.
-DB_CSV_TIMEOUT = 30.0  # seconds a download waits for its worker
+# a download waits while its worker keeps making progress. it gives up
+# after DB_CSV_TIMEOUT seconds without progress (a stuck worker), or
+# after DB_CSV_MAX_WAIT seconds in all. the work is proportional to the
+# firing's length and the old fixed 30 s limit was not enough on the
+# kiln's single core 700 MHz pi: 26k rows took about 35 s there.
+DB_CSV_TIMEOUT = 30.0  # seconds without progress before a download gives up
+DB_CSV_MAX_WAIT = 900.0  # hard cap on one download, however much progress
 DB_CSV_POLL = 0.05  # seconds between completion checks
+CSV_PROGRESS_ROWS = 500  # the worker reports progress every this many rows
 _csv_jobs_lock = threading.Lock()
 _csv_jobs = {}
 _csv_job_next = [0]
@@ -950,6 +974,7 @@ def _start_csv_build(firing_id):
             "filename": None,
             "error": None,
             "status": None,
+            "progress": time.monotonic(),
         }
     thread = threading.Thread(
         target=_build_csv_job,
@@ -984,27 +1009,31 @@ def _build_csv_job(job_id, firing_id):
                 if frow is None:
                     result.update(error="firing not found", status=404)
                 else:
-                    rows = db._con.execute(
+                    cursor = db._con.execute(
                         "SELECT t, runtime, temp, target, heat,"
                         " err, pid, p, i, d, out"
                         " FROM samples WHERE firing_id = ?"
                         " ORDER BY id",
                         (frow[0],),
-                    ).fetchall()
-                    if not rows:
+                    )
+                    first = cursor.fetchone()
+                    if first is None:
                         result.update(error="no samples found for this firing", status=404)
                     else:
+                        rows = itertools.chain([first], cursor)
                         firing = {
                             "id": frow[0],
                             "profile": frow[1],
                             "totaltime": frow[2],
                             "start": "",
                         }
-                        first_t = rows[0][0]
+                        first_t = first[0]
                         if first_t:
                             firing["start"] = _wall_to_stamp(first_t)
                         result.update(
-                            csv=_db_firing_to_csv(firing, rows, step),
+                            csv=_db_firing_to_csv(
+                                firing, rows, step, lambda: _touch_csv_job(job_id)
+                            ),
                             filename=_firing_filename(firing),
                             error=None,
                             status=200,
@@ -1020,22 +1049,38 @@ def _build_csv_job(job_id, firing_id):
             stored.update(result)
 
 
-def _wait_csv_job(job_id, timeout=DB_CSV_TIMEOUT):
+def _touch_csv_job(job_id):
+    """worker side: record that the job is still making progress."""
+    with _csv_jobs_lock:
+        job = _csv_jobs.get(job_id)
+        if job is not None:
+            job["progress"] = time.monotonic()
+
+
+def _wait_csv_job(job_id, timeout=None, max_wait=None):
     """yield (gevent.sleep, never block the hub) until the worker
-    marks the job done. returns the job dict, or None on timeout."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    marks the job done. returns the job dict, or None when the worker
+    has made no progress for timeout seconds or the wait has lasted
+    max_wait seconds. the defaults are read at call time."""
+    if timeout is None:
+        timeout = DB_CSV_TIMEOUT
+    if max_wait is None:
+        max_wait = DB_CSV_MAX_WAIT
+    started = time.monotonic()
+    while True:
+        now = time.monotonic()
         with _csv_jobs_lock:
             job = _csv_jobs.get(job_id)
-            done = bool(job and job.get("done"))
             snapshot = dict(job) if job else None
-        if done:
+        if snapshot and snapshot.get("done"):
             return snapshot
+        last_progress = snapshot.get("progress", started) if snapshot else started
+        if now - last_progress > timeout or now - started > max_wait:
+            return None
         # yield to the hub instead of blocking it: gevent is not
         # monkey-patched here, so a plain join/sleep would stall
         # every other request.
         gevent.sleep(DB_CSV_POLL)
-    return None
 
 
 @app.get("/api/firings")
@@ -1502,6 +1547,7 @@ def start_run(wanted, startat=0, allow_seek=None):
     the beginning regardless of the current kiln temperature.
     returns True if the run started, False if the profile was not found.
     raises OvenBusyError if the oven is not idle.
+    raises ValueError, without starting, if the profile data is invalid.
     """
     if allow_seek is None:
         allow_seek = True
@@ -1514,12 +1560,26 @@ def start_run(wanted, startat=0, allow_seek=None):
         log.error("profile %s not found" % wanted)
         return False
 
+    # never run data that is not a clean list of [time, temp] points
+    error = profile_shape_error(profile.get("data"))
+    if error:
+        log.error("refusing to run profile %s: %s" % (wanted, error))
+        raise ValueError("profile %s is invalid: %s" % (wanted, error))
+
     # disk profiles tagged temp_units "c" are already internal celsius.
     # legacy profiles predate temp_units and are stored in fahrenheit.
     # convert those to celsius before running, the same way the ui does.
-    if profile.get("temp_units") != "c":
-        profile = convert_to_c(profile)
-        profile["temp_units"] = "c"
+    # an unrecognised tag is refused rather than guessed at.
+    try:
+        profile = profile_to_c(profile)
+    except ValueError as e:
+        log.error("not running profile %s: %s" % (wanted, e))
+        return False
+
+    error = profile_range_error(profile["data"])
+    if error:
+        log.error("refusing to run profile %s: %s" % (wanted, error))
+        raise ValueError("profile %s is invalid: %s" % (wanted, error))
 
     # FIXME juggling of json should happen in the Profile class
     profile_json = json.dumps(profile)
@@ -1539,6 +1599,8 @@ def parse_start_time(value):
         raise ValueError("start_time is required")
     if isinstance(value, (int, float)):
         epoch = float(value)
+        if not math.isfinite(epoch):
+            raise ValueError("start_time must be a finite number")
     else:
         text = str(value).strip()
         try:
@@ -1553,6 +1615,27 @@ def parse_start_time(value):
     return epoch
 
 
+def parse_startat(value, profile):
+    """
+    validate the startat (minutes into the profile) of a scheduled run.
+    must be a finite number from 0 up to the profile's duration, when the
+    duration can be worked out. returns the value (None means 0).
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("startat must be a number of minutes")
+    try:
+        longest = max(t for t, _ in profile["data"]) / 60
+    except (KeyError, TypeError, ValueError):
+        longest = None
+    if value < 0:
+        raise ValueError("startat must not be negative")
+    if longest is not None and value > longest:
+        raise ValueError("startat must be at most %g minutes, the length of the profile" % longest)
+    return value
+
+
 def api_schedule(json_body):
     """
     handle the api schedule command. schedules a kiln run of the given
@@ -1561,13 +1644,14 @@ def api_schedule(json_body):
     wanted = json_body.get("profile")
     if not wanted:
         return {"success": False, "error": "profile is required"}
-    if find_profile(wanted) is None:
+    profile = find_profile(wanted)
+    if profile is None:
         return {"success": False, "error": "profile %s not found" % wanted}
     try:
         epoch = parse_start_time(json_body.get("start_time"))
+        startat = parse_startat(json_body.get("startat"), profile)
     except ValueError as e:
         return {"success": False, "error": str(e)}
-    startat = json_body.get("startat", 0) or 0
     chain_after = json_body.get("chain_after")
     if chain_after:
         if isinstance(chain_after, str) and chain_after.startswith("sched:"):
@@ -1626,10 +1710,44 @@ def chain_anchor_ready(chain_after):
     return False
 
 
+def chain_anchor_failure(chain_after):
+    """why a chained firing must not start, or None when the firing it
+    follows completed. call it once chain_anchor_ready() is true and the
+    oven is idle. only a firing that ran to its end is followed by an
+    unattended one: after an abort, a stop or a skipped anchor schedule
+    something is wrong and someone should look at the kiln first."""
+    if chain_after.startswith("run:"):
+        sequence = int(chain_after[len("run:") :])
+        reason = oven.end_reasons.get(sequence)
+        if reason == END_COMPLETED:
+            return None
+        return "the firing it follows (run %d) did not complete (%s)" % (
+            sequence,
+            reason or "end reason unknown",
+        )
+    if chain_after.startswith("sched:"):
+        anchor = chain_after[len("sched:") :]
+        for entry in scheduler.list():
+            if entry["id"] == anchor:
+                if entry.get("status") == "skipped":
+                    return "the schedule it follows (%s) was skipped" % anchor
+        # the anchor schedule started a firing, and the oven is idle again:
+        # that firing is the one that ended last
+        reason = oven.end_reasons.get(oven.ended_run_sequence)
+        if reason == END_COMPLETED:
+            return None
+        return "the firing it follows (schedule %s) did not complete (%s)" % (
+            anchor,
+            reason or "end reason unknown",
+        )
+    return "unrecognized chain_after %s" % chain_after
+
+
 def fire_scheduled_run(entry):
     """
     callback used by the scheduler to start a scheduled kiln run.
-    returns True if the run started.
+    returns True if the run started, False if it cannot start yet, or a
+    string (the reason) if it must never start.
     """
     chain_after = entry.get("chain_after")
     if chain_after:
@@ -1639,6 +1757,9 @@ def fire_scheduled_run(entry):
             return False
         if oven.state != "IDLE":
             return False
+        failure = chain_anchor_failure(chain_after)
+        if failure:
+            return "chained firing not started: %s" % failure
         if time.time() < oven.idle_since + config.schedule_chain_buffer:
             return False
     elif oven.state != "IDLE":
@@ -1650,7 +1771,12 @@ def fire_scheduled_run(entry):
     startat = entry.get("startat", 0) or 0
     # a scheduled run always starts from the beginning (or the requested
     # startat) regardless of how hot the kiln is from a previous run.
-    if not start_run(entry["profile"], startat, allow_seek=False):
+    try:
+        started = start_run(entry["profile"], startat, allow_seek=False)
+    except ValueError as e:
+        log.error("schedule %s could not fire: %s" % (entry["id"], e))
+        return False
+    if not started:
         log.error(
             "schedule %s could not fire, profile %s not found" % (entry["id"], entry["profile"])
         )
@@ -1679,17 +1805,91 @@ def reload_config_module():
     importlib.reload(config)
 
 
+# settings in config.py that are temperatures or temperature differences, so
+# they are written in whatever temp_scale says. changing the scale without
+# changing these re-reads the same numbers in the other unit.
+TEMPERATURE_SETTINGS = (
+    "emergency_shutoff_temp",
+    "emergency_heat_rate",
+    "cooled_safe_temp",
+    "relay_stuck_on_rise",
+    "temp_implausible_jump",
+    "pid_control_window",
+    "throttle_below_temp",
+    "thermocouple_offset",
+    "sim_t_env",
+)
+
+
+def _config_literals(text, names):
+    """return {name: value} for each of names that config text assigns a
+    plain literal at the top level. the text is parsed, never run."""
+    found = {}
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id in names:
+                try:
+                    found[target.id] = ast.literal_eval(node.value)
+                except ValueError:
+                    found.pop(target.id, None)
+    return found
+
+
+def unconverted_temperature_settings(old_text, new_text):
+    """names of the temperature settings that kept the same non-zero number
+    while temp_scale changed between old_text and new_text. an empty list
+    means the scale did not change or every setting moved. it checks that a
+    value changed, not that it was converted correctly."""
+    names = ("temp_scale",) + TEMPERATURE_SETTINGS
+    old = _config_literals(old_text, names)
+    new = _config_literals(new_text, names)
+    old_scale = old.get("temp_scale")
+    new_scale = new.get("temp_scale")
+    if not isinstance(old_scale, str) or not isinstance(new_scale, str):
+        return []
+    if old_scale.lower() == new_scale.lower():
+        return []
+    same = []
+    for name in TEMPERATURE_SETTINGS:
+        before, after = old.get(name), new.get(name)
+        numbers = all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in (before, after)
+        )
+        if numbers and before == after and after != 0:
+            same.append(name)
+    return same
+
+
 def save_config(text):
     """validate and write config.py, then reload the config module so
     the running process uses the new values. if the reload fails the
-    previous config is restored and the reload is retried."""
+    previous config is restored and the reload is retried. the file
+    being replaced is first copied to config.py.bak, so a save that is
+    valid but wrong can still be undone by hand."""
     compile(text, "config.py", "exec")
     with open(config.__file__, "r") as f:
         original = f.read()
+    unconverted = unconverted_temperature_settings(original, text)
+    if unconverted:
+        old_scale = _config_literals(original, ("temp_scale",))["temp_scale"]
+        new_scale = _config_literals(text, ("temp_scale",))["temp_scale"]
+        raise ValueError(
+            "temp_scale changed from %s to %s, but these settings still have the same "
+            "numbers, so they would now be read in the new scale: %s. Convert them in "
+            "the same save." % (old_scale, new_scale, ", ".join(unconverted))
+        )
+    try:
+        with open(config.__file__ + ".bak", "w") as f:
+            f.write(original)
+    except OSError as e:
+        # a missing backup must not stop a save the user asked for
+        log.warning("could not write config.py.bak: %s" % e)
     with open(config.__file__, "w") as f:
         f.write(text)
     try:
         reload_config_module()
+        display_scale()  # a bad temp_scale is rejected like a failed reload
     except Exception:
         with open(config.__file__, "w") as f:
             f.write(original)
@@ -1879,13 +2079,33 @@ def handle_tune():
         method = body.get("method", DEFAULT_METHOD)
         tangent_divisor = body.get("tangent_divisor", 8)
 
+        # reject everything that could not be a temperature here, before
+        # the relay is touched: nan, infinity, booleans, text
         try:
+            if isinstance(target_temp, bool):
+                raise ValueError
             target_c = to_c(float(target_temp))
+            if not math.isfinite(target_c):
+                raise ValueError
         except (ValueError, TypeError):
             return {"success": False, "error": "invalid target_temp"}
 
+        current_c = oven._current_temp()
+        if current_c is None:
+            return {"success": False, "error": "cannot read the current temperature"}
+        error = check_target(target_c, current_c)
+        if error:
+            return {"success": False, "error": error}
+
+        # an unknown method used to be found only after the full heat
+        # and cool cycle had run
+        if not isinstance(method, str) or method not in ZN_TABLES:
+            return {"success": False, "error": "unknown method: %s" % (method,)}
+
         try:
             tangent_divisor = float(tangent_divisor)
+            if not math.isfinite(tangent_divisor):
+                raise ValueError
         except (ValueError, TypeError):
             return {"success": False, "error": "invalid tangent_divisor"}
 
@@ -2021,10 +2241,14 @@ def import_profile(profile):
         raise ValueError("invalid profile name")
     if not isinstance(profile.get("data"), list):
         raise ValueError("profile has no data")
+    error = profile_shape_error(profile["data"])
+    if error:
+        raise ValueError(error)
     profile["name"] = str(profile["name"])
-    if profile.get("temp_units") != "c":
-        profile = convert_to_c(profile)
-        profile["temp_units"] = "c"
+    profile = profile_to_c(profile)
+    error = profile_range_error(profile["data"])
+    if error:
+        raise ValueError(error)
     os.makedirs(profile_path, exist_ok=True)
     filepath = os.path.join(profile_path, profile["name"] + ".json")
     with open(filepath, "w+") as f:
@@ -2065,12 +2289,12 @@ def profile_for_display(profile):
         "name": str(profile.get("name") or ""),
         "data": [(float(t), float(x)) for (t, x) in profile["data"]],
     }
-    if profile.get("temp_units") != "c":
+    if profile_units(profile) == "f":
         out = convert_to_c(out)
-    if config.temp_scale == "f":
+    if display_scale() == "f":
         out = convert_to_f(out)
     out["data"] = sorted([t, x] for (t, x) in out["data"])
-    out["temp_units"] = config.temp_scale
+    out["temp_units"] = display_scale()
     return out
 
 
@@ -2347,6 +2571,9 @@ def handle_control():
                         try:
                             # the profile comes in display scale from the ui,
                             # store/use it internally in celsius
+                            error = display_profile_error(profile_obj)
+                            if error:
+                                raise ValueError(error)
                             profile = Profile(json.dumps(add_temp_units(profile_obj)))
                             oven.run_profile(profile)
                             ovenWatcher.record(profile)
@@ -2422,6 +2649,9 @@ def handle_storage():
                         )
                         msgdict["resp"] = "FAIL"
                         msgdict["error"] = invalid_profile_name_error(name)
+                    elif error := display_profile_error(profile_obj):
+                        msgdict["resp"] = "FAIL"
+                        msgdict["error"] = error
                     elif save_profile(profile_obj, force):
                         msgdict["resp"] = "OK"
                     else:
@@ -2474,6 +2704,80 @@ def valid_profile_name(name):
     return bool(re.match(r"^[A-Za-z0-9._-]+$", name))
 
 
+# lowest profile temperature accepted, in celsius. it only has to catch
+# garbage; a target below ambient just leaves the heater off.
+PROFILE_MIN_TEMP_C = -50
+
+
+def profile_shape_error(data):
+    """why profile data is not a clean list of [time, temperature] points,
+    or None. checks only what needs no unit knowledge, so it is safe to
+    run before any conversion: at least 2 points, each a pair of finite
+    numbers (not strings, booleans or null), time >= 0 and non-decreasing."""
+    if not isinstance(data, (list, tuple)) or len(data) < 2:
+        return "profile data must be a list of at least 2 [time, temperature] points"
+    previous = None
+    for n, point in enumerate(data, 1):
+        if not isinstance(point, (list, tuple)) or len(point) != 2:
+            return "point %d is not a [time, temperature] pair" % n
+        for value in point:
+            try:
+                finite = (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                )
+            except OverflowError:  # an integer too large for a float
+                finite = False
+            if not finite:
+                return "point %d: time and temperature must be finite numbers" % n
+        seconds = point[0]
+        if seconds < 0:
+            return "point %d: time must not be negative" % n
+        if previous is not None and seconds < previous:
+            return "point %d: time %s is earlier than the previous point (%s)" % (
+                n,
+                seconds,
+                previous,
+            )
+        previous = seconds
+    return None
+
+
+def profile_range_error(data):
+    """why a profile's temperatures, which must already be in celsius and
+    have passed profile_shape_error, are not acceptable, or None. a target
+    above emergency_shutoff_temp would only ever trip the emergency stop."""
+    limit = to_c(config.emergency_shutoff_temp)
+    for n, (_, temp) in enumerate(data, 1):
+        if temp < PROFILE_MIN_TEMP_C:
+            return "point %d: temperature %.0f C is below the minimum of %.0f C" % (
+                n,
+                temp,
+                PROFILE_MIN_TEMP_C,
+            )
+        if temp > limit + 1e-6:
+            return "point %d: temperature %.0f %s is above the emergency shutoff of %.0f %s" % (
+                n,
+                to_display(temp),
+                config.temp_scale.upper(),
+                to_display(limit),
+                config.temp_scale.upper(),
+            )
+    return None
+
+
+def display_profile_error(profile):
+    """why a profile from the ui (data in the display scale) cannot be
+    saved or run, or None."""
+    if not isinstance(profile, dict):
+        return "profile must be an object"
+    error = profile_shape_error(profile.get("data"))
+    if error:
+        return error
+    return profile_range_error([(secs, to_c(temp)) for (secs, temp) in profile["data"]])
+
+
 def invalid_profile_name_error(name):
     """human-readable reason a schedule name was rejected for saving.
     shown in the web ui, which slugifies names before sending but must
@@ -2486,8 +2790,9 @@ def invalid_profile_name_error(name):
 
 def get_profiles():
     """return all readable profiles in the display scale. corrupt or
-    malformed files are skipped so one bad file cannot break the
-    storage websocket for every client."""
+    malformed files, and profiles whose data cannot be converted, are
+    skipped so one bad file cannot break the storage websocket for every
+    client."""
     try:
         profile_files = os.listdir(profile_path)
     except OSError:
@@ -2504,9 +2809,13 @@ def get_profiles():
         if not isinstance(profile, dict):
             log.error("skipping malformed profile %s" % (path))
             continue
+        try:
+            profile = normalize_temp_units([profile])[0]
+        except Exception as e:
+            log.error("skipping profile %s that could not be converted: %s" % (path, e))
+            continue
         profiles.append(profile)
-    profiles = normalize_temp_units(profiles)
-    return json.dumps(sorted(profiles, key=lambda x: x.get("name", "")))
+    return json.dumps(sorted(profiles, key=lambda x: str(x.get("name") or "")))
 
 
 def save_profile(profile, force=False):
@@ -2515,6 +2824,10 @@ def save_profile(profile, force=False):
             "refusing to save profile with unsafe name %r"
             % (profile.get("name") if isinstance(profile, dict) else profile,)
         )
+        return False
+    error = display_profile_error(profile)
+    if error:
+        log.error("refusing to save profile %s: %s" % (profile["name"], error))
         return False
     profile = add_temp_units(profile)
     profile_json = json.dumps(profile)
@@ -2537,7 +2850,7 @@ def add_temp_units(profile):
     this way folks can share profiles
     """
     profile["temp_units"] = "c"
-    if config.temp_scale == "f":
+    if display_scale() == "f":
         profile = convert_to_c(profile)
     return profile
 
@@ -2561,10 +2874,12 @@ def normalize_temp_units(profiles):
     normalized = []
     for profile in profiles:
         stored_units = profile.get("temp_units")
-        if stored_units == "c" and config.temp_scale == "f":
+        if isinstance(stored_units, str):
+            stored_units = stored_units.lower()
+        if stored_units == "c" and display_scale() == "f":
             profile = convert_to_f(profile)
             profile["temp_units"] = "f"
-        elif stored_units == "f" and config.temp_scale == "c":
+        elif stored_units == "f" and display_scale() == "c":
             profile = convert_to_c(profile)
             profile["temp_units"] = "c"
         normalized.append(profile)
@@ -2591,7 +2906,7 @@ def get_config():
         {
             "simulate": config.simulate,
             "version": __version__,
-            "temp_scale": config.temp_scale,
+            "temp_scale": display_scale(),
             "time_scale_slope": config.time_scale_slope,
             "time_scale_profile": config.time_scale_profile,
             "kwh_rate": config.kwh_rate,
@@ -2605,6 +2920,18 @@ def exit_signal_handler(signum, frame):
     """SIGTERM and SIGINT: force the heater off, then exit cleanly."""
     oven.shutdown()
     sys.exit(0)
+
+
+def schedule_tick():
+    """fire any scheduled runs that are due, then arm the next tick. the
+    re-arm must always happen: an exception here that skipped it would
+    silently stop every scheduled firing until the process restarted."""
+    try:
+        scheduler.fire_due()
+    except Exception:
+        log.exception("scheduler tick failed")
+    finally:
+        gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
 
 
 def main():
@@ -2626,10 +2953,6 @@ def main():
     # run the scheduled runs background loop. this is a gevent greenlet
     # that yields to the hub, so it must NOT use blocking time.sleep.
     # gevent is not monkey-patched in this project.
-    def schedule_tick():
-        scheduler.fire_due()
-        gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
-
     gevent.spawn_later(config.schedule_poll_interval, schedule_tick)
 
     # the firing list/csv export reads db/firings.db directly (indexed

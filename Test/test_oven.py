@@ -11,6 +11,7 @@ import pytest
 from lib.oven import (
     DupFilter,
     Duplogger,
+    END_COMPLETED,
     Max31855_Error,
     Max31856_Error,
     Oven,
@@ -372,6 +373,17 @@ def test_abort_run_tracks_ended_sequence_and_idle_since(no_auto_restarts):
     assert oven.ended_run_sequence == seq
 
 
+def test_stop_takes_the_oven_out_of_tuning(no_auto_restarts):
+    """the tuner's loop ends when oven.state is no longer TUNING, so the
+    main Stop button must change it. (A new run request cannot: run_profile
+    refuses to start unless the oven is idle, and TUNING is not idle.)"""
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.state = "TUNING"
+    oven.abort_run()
+    assert oven.state != "TUNING"
+
+
 def test_get_state():
     oven = Oven()
     state = oven.get_state()
@@ -394,6 +406,35 @@ def test_get_state():
         "temp_errors",
     ):
         assert key in state
+
+
+def test_abort_run_records_why_each_run_ended(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason="too many thermocouple errors")
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    assert oven.end_reasons == {1: "too many thermocouple errors", 2: END_COMPLETED}
+
+
+def test_abort_run_while_idle_does_not_overwrite_the_end_reason(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    oven.run_profile(get_profile(), startat=0, allow_seek=False)
+    oven.abort_run(reason=END_COMPLETED)
+    oven.abort_run()  # a stop pressed while idle
+    assert oven.end_reasons == {1: END_COMPLETED}
+
+
+def test_end_reasons_keep_only_recent_runs(no_auto_restarts):
+    oven = Oven()
+    oven.board = FakeBoard(250)
+    for _ in range(30):
+        oven.run_profile(get_profile(), startat=0, allow_seek=False)
+        oven.abort_run(reason=END_COMPLETED)
+    assert len(oven.end_reasons) == 20
+    assert 30 in oven.end_reasons and 1 not in oven.end_reasons
 
 
 def test_get_state_reports_duty_cycle_read_errors():
@@ -744,6 +785,18 @@ def test_state_file_is_old(tmp_path, monkeypatch):
     assert oven.state_file_is_old() is False
 
 
+def test_state_file_is_old_when_mtime_is_in_the_future(tmp_path, monkeypatch):
+    """a Pi with no real-time clock can boot on a time before the state
+    file was written. a negative age must not pass for a fresh file."""
+    monkeypatch.setattr(config, "automatic_restart_state_file", str(tmp_path / "state.json"))
+    oven = Oven()
+    state_file = tmp_path / "state.json"
+    state_file.write_text(json.dumps({"state": "RUNNING"}))
+    ahead = datetime.datetime.now().timestamp() + 3 * 24 * 60 * 60
+    os.utime(state_file, (ahead, ahead))
+    assert oven.state_file_is_old() is True
+
+
 def test_should_i_automatic_restart(tmp_path, monkeypatch):
     state_file = tmp_path / "state.json"
     monkeypatch.setattr(config, "automatic_restart_state_file", str(state_file))
@@ -898,6 +951,51 @@ def test_restart_prefers_embedded_profile_data(tmp_path, monkeypatch):
     assert oven.automatic_restart() is True
     assert oven.state == "RUNNING"
     assert oven.profile.name == "t"
+
+
+def test_restart_converts_legacy_fahrenheit_profile_file(tmp_path, monkeypatch):
+    """a profile file with no temp_units tag is Fahrenheit (as in
+    start_run). the resume fallback used to load it unconverted, so a
+    1832 F target ran as 1832 C."""
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "legacy", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "legacy.json", "w") as f:
+        json.dump({"name": "legacy", "data": [[0, 70], [3600, 1832]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[0][1] == pytest.approx((70 - 32) * 5 / 9)
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+@pytest.mark.parametrize("tag", ["c", "C"])
+def test_restart_keeps_celsius_profile_file(tmp_path, monkeypatch, tag):
+    oven, _ = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "metric", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "metric.json", "w") as f:
+        json.dump({"name": "metric", "temp_units": tag, "data": [[0, 20], [3600, 1000]]}, f)
+    assert oven.automatic_restart() is True
+    assert oven.profile.data[1][1] == pytest.approx(1000)
+
+
+def test_restart_does_not_resume_profile_file_with_unknown_units(tmp_path, monkeypatch):
+    """an unrecognised temp_units tag is never guessed at: the profile is
+    skipped, so the oven stays idle and the resume file is preserved."""
+    oven, state_file = _restart_env(
+        tmp_path,
+        monkeypatch,
+        {"state": "RUNNING", "runtime": 0, "profile": "odd", "cost": 0},
+    )
+    with open(tmp_path / "storage" / "profiles" / "odd.json", "w") as f:
+        json.dump({"name": "odd", "temp_units": "kelvin", "data": [[0, 20], [3600, 1000]]}, f)
+    with pytest.raises(RestartRetry):
+        oven.automatic_restart()
+    assert oven.state == "IDLE"
+    assert json.loads(state_file.read_text())["state"] == "RUNNING"
 
 
 def test_restart_matches_profile_by_name_not_filename(tmp_path, monkeypatch):
@@ -1753,6 +1851,22 @@ def test_simulated_sensor_is_never_stale():
     assert TempSensorSimulated().seconds_since_good_read() == 0
 
 
+def test_sensor_has_no_reading_until_the_first_good_read():
+    """TempTracker reports 0 while it is empty (so nothing crashes), which
+    is not a temperature. the sensor must be able to say it has none yet."""
+    sensor = make_sensor()
+    sensor.temptracker = TempTracker()
+    assert sensor.temperature() == 0
+    assert not sensor.has_reading()
+    sensor.temptracker.add(76.0)
+    assert sensor.has_reading()
+    assert sensor.temperature() == 76.0
+
+
+def test_simulated_sensor_always_has_a_reading():
+    assert TempSensorSimulated().has_reading()
+
+
 ########################################################################
 # Stale temperature readings abort the run
 ########################################################################
@@ -2359,17 +2473,23 @@ def test_temp_sensor_real_hardware_spi(monkeypatch):
 
 def _slow_fsync_on(monkeypatch, thread_name, delay=0.4):
     """make the state file write slow, but only on the named thread (an
-    SD card that stalls one writer while the other goes straight through)"""
+    SD card that stalls one writer while the other goes straight through).
+    returns an Event that is set when that thread enters fsync, so a test
+    can wait for the stall to begin instead of guessing how long the
+    thread takes to get there (a fixed sleep failed on a busy CI runner)"""
     import threading
 
     real_fsync = os.fsync
+    entered = threading.Event()
 
     def fsync(fd):
         if threading.current_thread().name == thread_name:
+            entered.set()
             threading.Event().wait(delay)
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", fsync)
+    return entered
 
 
 def _running_oven(tmp_path, monkeypatch):
@@ -2390,7 +2510,7 @@ def test_stop_during_slow_save_is_not_undone(tmp_path, monkeypatch):
     import threading
 
     oven = _running_oven(tmp_path, monkeypatch)
-    _slow_fsync_on(monkeypatch, "slow-saver")
+    stalled = _slow_fsync_on(monkeypatch, "slow-saver")
     errors = []
 
     def tick_save():
@@ -2401,7 +2521,7 @@ def test_stop_during_slow_save_is_not_undone(tmp_path, monkeypatch):
 
     saver = threading.Thread(target=tick_save, name="slow-saver")
     saver.start()
-    time.sleep(0.1)  # the saver has taken its snapshot and is stalled
+    assert stalled.wait(5), "the saver never reached fsync"  # snapshot taken, now stalled
     oven.abort_run()
     saver.join()
 
@@ -2419,12 +2539,12 @@ def test_idle_tick_does_not_resume_a_firing_being_stopped(tmp_path, monkeypatch)
 
     oven = _running_oven(tmp_path, monkeypatch)
     oven.save_state()  # the RUNNING file an earlier tick left behind
-    _slow_fsync_on(monkeypatch, "stopper")
+    stalled = _slow_fsync_on(monkeypatch, "stopper")
     monkeypatch.setattr(oven_module().time, "sleep", lambda secs: None)
 
     stopper = threading.Thread(target=oven.abort_run, name="stopper")
     stopper.start()
-    time.sleep(0.1)  # reset() has run, the IDLE save is stalled
+    assert stalled.wait(5), "the stopper never reached fsync"  # reset() has run, IDLE save stalled
     assert oven.state == "IDLE"
     oven._run_once()
     stopper.join()

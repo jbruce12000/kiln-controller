@@ -2481,6 +2481,8 @@ function refreshFirings() {
     });
 }
 
+var firingCsvBusy = false;
+
 function downloadFiringCsv() {
   var sel = $('firing_select');
   var id = sel ? sel.value : '';
@@ -2488,6 +2490,14 @@ function downloadFiringCsv() {
     showGrowl('<i class="bi bi-exclamation-triangle-fill"></i> No firing selected.', 'error', 5000);
     return;
   }
+  // a long firing takes about 40 s to build on the Pi's single core, and a
+  // second request would slow the first down, so allow only one at a time.
+  if (firingCsvBusy) {
+    showGrowl('<i class="bi bi-hourglass-split"></i> A CSV is already being built. Please wait.', 'error', 5000);
+    return;
+  }
+  firingCsvBusy = true;
+  showGrowl('<i class="bi bi-hourglass-split"></i> Building the CSV. A long firing can take a minute; the download starts when it is ready.', 'info', 8000);
   fetch('/api/firings/' + encodeURIComponent(id) + '/csv')
     .then(function(r) {
       if (r.ok) {
@@ -2516,6 +2526,9 @@ function downloadFiringCsv() {
     })
     .catch(function(err) {
       showGrowl('<i class="bi bi-exclamation-triangle-fill"></i> ' + err.message, 'error', 8000);
+    })
+    .then(function() {
+      firingCsvBusy = false;
     });
 }
 

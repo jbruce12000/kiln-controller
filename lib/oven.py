@@ -8,7 +8,7 @@ import os
 import digitalio
 import adafruit_bitbangio as bitbangio
 import statistics
-from temp import to_c, to_display, delta_to_c, delta_to_display, display_pidstats
+from temp import to_c, to_display, delta_to_c, delta_to_display, display_pidstats, profile_to_c
 
 log = logging.getLogger(__name__)
 
@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 # operation; anything else is an abort worth a run_aborted alert.
 END_COMPLETED = "completed"
 END_STOPPED = "stopped"
+# how many recent runs Oven.end_reasons remembers
+MAX_END_REASONS = 20
 
 
 class DupFilter(object):
@@ -158,6 +160,11 @@ class TempSensor(threading.Thread):
         a sensor that cannot go stale (the simulator) reports 0."""
         return 0
 
+    def has_reading(self):
+        """True once temperature() reports a real reading. a sensor that
+        always has one (the simulator) never says otherwise."""
+        return True
+
 
 class TempSensorSimulated(TempSensor):
     """Simulates a temperature sensor"""
@@ -239,6 +246,11 @@ class TempSensorReal(TempSensor):
 
     def seconds_since_good_read(self):
         return time.monotonic() - self.last_good_read
+
+    def has_reading(self):
+        # until the first good read the tracker reports 0, which is not a
+        # temperature
+        return bool(self.temptracker.temps)
 
     def run(self):
         while True:
@@ -491,6 +503,10 @@ class Oven(threading.Thread):
         # can stretch a firing past its nominal profile duration).
         self.run_sequence = 0
         self.ended_run_sequence = 0
+        # why each recent firing ended (run_sequence -> reason), so a firing
+        # chained after one only starts if that one completed. only the
+        # last MAX_END_REASONS are kept.
+        self.end_reasons = {}
         self.idle_since = time.time()
 
     def shutdown(self):
@@ -604,6 +620,11 @@ class Oven(threading.Thread):
             "reason": reason,
         }
         was_active = self.state in ("RUNNING", "PAUSED")
+        if was_active:
+            # only a firing that was really running has an end reason; a
+            # stop while idle must not overwrite how the last one ended
+            self.end_reasons[self.run_sequence] = reason
+            self.end_reasons = dict(list(self.end_reasons.items())[-MAX_END_REASONS:])
         self.ended_run_sequence = max(self.ended_run_sequence, self.run_sequence)
         self.idle_since = time.time()
         self.reset()
@@ -806,6 +827,13 @@ class Oven(threading.Thread):
         which is exactly when nothing else is watching."""
         temp = self._current_temp()
         if temp is None:
+            return
+        # right after a start the real sensor has no reading yet and reports
+        # 0. baselining on that made the first real reading of a warm kiln
+        # look like a leap from 0 C: a false critical alert on every restart.
+        # getattr: a sensor object without the method is taken to have one.
+        has_reading = getattr(self.board.temp_sensor, "has_reading", None)
+        if has_reading is not None and not has_reading():
             return
 
         # temp_implausible: one reading that leaps from the previous one
@@ -1015,12 +1043,16 @@ class Oven(threading.Thread):
         """returns True is state files is older than 15 mins default
         False if younger
         True if state file cannot be opened or does not exist
+        True if the state file is newer than the clock (age is negative)
         """
         if os.path.isfile(config.automatic_restart_state_file):
             state_age = os.path.getmtime(config.automatic_restart_state_file)
             now = time.time()
             minutes = (now - state_age) / 60
-            if minutes <= config.automatic_restart_window:
+            # a negative age means the clock is behind the file (a Pi
+            # without a real-time clock boots on its last saved time).
+            # the file's real age is unknown, so it cannot be trusted.
+            if 0 <= minutes <= config.automatic_restart_window:
                 return False
         return True
 
@@ -1079,8 +1111,11 @@ class Oven(threading.Thread):
             if obj.get("name") != wanted:
                 continue
             try:
-                return Profile(json.dumps(obj))
-            except Exception:
+                # stored files may be legacy fahrenheit (no temp_units);
+                # the oven runs in celsius, as in start_run
+                return Profile(json.dumps(profile_to_c(obj)))
+            except Exception as e:
+                duplog.error("automatic restart: cannot use profile file %s: %s" % (filename, e))
                 continue
         return None
 

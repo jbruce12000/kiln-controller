@@ -10,6 +10,7 @@ thumbs.db
 .idea/*
 state.json
 state.json.tmp
+config.py.bak
 storage/schedules.json
 db/*.db
 db/*.db-wal
