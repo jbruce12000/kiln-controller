@@ -15,6 +15,7 @@ import re
 import base64
 import sqlite3
 import subprocess
+import ast
 import importlib
 import tempfile
 import threading
@@ -1679,6 +1680,62 @@ def reload_config_module():
     importlib.reload(config)
 
 
+# settings in config.py that are temperatures or temperature differences, so
+# they are written in whatever temp_scale says. changing the scale without
+# changing these re-reads the same numbers in the other unit.
+TEMPERATURE_SETTINGS = (
+    "emergency_shutoff_temp",
+    "emergency_heat_rate",
+    "cooled_safe_temp",
+    "relay_stuck_on_rise",
+    "temp_implausible_jump",
+    "pid_control_window",
+    "throttle_below_temp",
+    "thermocouple_offset",
+    "sim_t_env",
+)
+
+
+def _config_literals(text, names):
+    """return {name: value} for each of names that config text assigns a
+    plain literal at the top level. the text is parsed, never run."""
+    found = {}
+    for node in ast.parse(text).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id in names:
+                try:
+                    found[target.id] = ast.literal_eval(node.value)
+                except ValueError:
+                    found.pop(target.id, None)
+    return found
+
+
+def unconverted_temperature_settings(old_text, new_text):
+    """names of the temperature settings that kept the same non-zero number
+    while temp_scale changed between old_text and new_text. an empty list
+    means the scale did not change or every setting moved. it checks that a
+    value changed, not that it was converted correctly."""
+    names = ("temp_scale",) + TEMPERATURE_SETTINGS
+    old = _config_literals(old_text, names)
+    new = _config_literals(new_text, names)
+    old_scale = old.get("temp_scale")
+    new_scale = new.get("temp_scale")
+    if not isinstance(old_scale, str) or not isinstance(new_scale, str):
+        return []
+    if old_scale.lower() == new_scale.lower():
+        return []
+    same = []
+    for name in TEMPERATURE_SETTINGS:
+        before, after = old.get(name), new.get(name)
+        numbers = all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in (before, after)
+        )
+        if numbers and before == after and after != 0:
+            same.append(name)
+    return same
+
+
 def save_config(text):
     """validate and write config.py, then reload the config module so
     the running process uses the new values. if the reload fails the
@@ -1688,6 +1745,15 @@ def save_config(text):
     compile(text, "config.py", "exec")
     with open(config.__file__, "r") as f:
         original = f.read()
+    unconverted = unconverted_temperature_settings(original, text)
+    if unconverted:
+        old_scale = _config_literals(original, ("temp_scale",))["temp_scale"]
+        new_scale = _config_literals(text, ("temp_scale",))["temp_scale"]
+        raise ValueError(
+            "temp_scale changed from %s to %s, but these settings still have the same "
+            "numbers, so they would now be read in the new scale: %s. Convert them in "
+            "the same save." % (old_scale, new_scale, ", ".join(unconverted))
+        )
     try:
         with open(config.__file__ + ".bak", "w") as f:
             f.write(original)
