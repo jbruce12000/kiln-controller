@@ -160,6 +160,11 @@ class TempSensor(threading.Thread):
         a sensor that cannot go stale (the simulator) reports 0."""
         return 0
 
+    def has_reading(self):
+        """True once temperature() reports a real reading. a sensor that
+        always has one (the simulator) never says otherwise."""
+        return True
+
 
 class TempSensorSimulated(TempSensor):
     """Simulates a temperature sensor"""
@@ -241,6 +246,11 @@ class TempSensorReal(TempSensor):
 
     def seconds_since_good_read(self):
         return time.monotonic() - self.last_good_read
+
+    def has_reading(self):
+        # until the first good read the tracker reports 0, which is not a
+        # temperature
+        return bool(self.temptracker.temps)
 
     def run(self):
         while True:
@@ -817,6 +827,13 @@ class Oven(threading.Thread):
         which is exactly when nothing else is watching."""
         temp = self._current_temp()
         if temp is None:
+            return
+        # right after a start the real sensor has no reading yet and reports
+        # 0. baselining on that made the first real reading of a warm kiln
+        # look like a leap from 0 C: a false critical alert on every restart.
+        # getattr: a sensor object without the method is taken to have one.
+        has_reading = getattr(self.board.temp_sensor, "has_reading", None)
+        if has_reading is not None and not has_reading():
             return
 
         # temp_implausible: one reading that leaps from the previous one
