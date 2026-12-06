@@ -8,6 +8,7 @@ import sys
 import csv
 import logging
 import json
+import math
 import datetime
 import tarfile
 import io
@@ -45,7 +46,7 @@ from temp import f_to_c, c_to_f, to_c
 from oven import SimulatedOven, RealOven, Profile, OvenBusyError
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
-from tuner import Tuner, DEFAULT_METHOD
+from tuner import Tuner, DEFAULT_METHOD, ZN_TABLES, check_target
 from alerts import (
     AlertStore,
     AlertManager,
@@ -1912,13 +1913,33 @@ def handle_tune():
         method = body.get("method", DEFAULT_METHOD)
         tangent_divisor = body.get("tangent_divisor", 8)
 
+        # reject everything that could not be a temperature here, before
+        # the relay is touched: nan, infinity, booleans, text
         try:
+            if isinstance(target_temp, bool):
+                raise ValueError
             target_c = to_c(float(target_temp))
+            if not math.isfinite(target_c):
+                raise ValueError
         except (ValueError, TypeError):
             return {"success": False, "error": "invalid target_temp"}
 
+        current_c = oven._current_temp()
+        if current_c is None:
+            return {"success": False, "error": "cannot read the current temperature"}
+        error = check_target(target_c, current_c)
+        if error:
+            return {"success": False, "error": error}
+
+        # an unknown method used to be found only after the full heat
+        # and cool cycle had run
+        if not isinstance(method, str) or method not in ZN_TABLES:
+            return {"success": False, "error": "unknown method: %s" % (method,)}
+
         try:
             tangent_divisor = float(tangent_divisor)
+            if not math.isfinite(tangent_divisor):
+                raise ValueError
         except (ValueError, TypeError):
             return {"success": False, "error": "invalid tangent_divisor"}
 
