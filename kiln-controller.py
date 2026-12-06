@@ -42,7 +42,14 @@ script_dir = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, script_dir + "/lib/")
 profile_path = config.kiln_profiles_directory
 
-from temp import f_to_c, c_to_f, to_c
+from temp import f_to_c, c_to_f, to_c, display_scale, profile_to_c, profile_units
+
+# refuse to start on a temp_scale that is neither c nor f: every setting in
+# config.py is read in that scale, so a wrong guess loosens the safety limits.
+try:
+    display_scale()
+except ValueError as e:
+    sys.exit("config.py: %s" % e)
 from oven import SimulatedOven, RealOven, Profile, OvenBusyError
 from ovenWatcher import OvenWatcher
 from scheduler import Scheduler
@@ -1551,9 +1558,12 @@ def start_run(wanted, startat=0, allow_seek=None):
     # disk profiles tagged temp_units "c" are already internal celsius.
     # legacy profiles predate temp_units and are stored in fahrenheit.
     # convert those to celsius before running, the same way the ui does.
-    if profile.get("temp_units") != "c":
-        profile = convert_to_c(profile)
-        profile["temp_units"] = "c"
+    # an unrecognised tag is refused rather than guessed at.
+    try:
+        profile = profile_to_c(profile)
+    except ValueError as e:
+        log.error("not running profile %s: %s" % (wanted, e))
+        return False
 
     # FIXME juggling of json should happen in the Profile class
     profile_json = json.dumps(profile)
@@ -1724,6 +1734,7 @@ def save_config(text):
         f.write(text)
     try:
         reload_config_module()
+        display_scale()  # a bad temp_scale is rejected like a failed reload
     except Exception:
         with open(config.__file__, "w") as f:
             f.write(original)
@@ -2076,9 +2087,7 @@ def import_profile(profile):
     if not isinstance(profile.get("data"), list):
         raise ValueError("profile has no data")
     profile["name"] = str(profile["name"])
-    if profile.get("temp_units") != "c":
-        profile = convert_to_c(profile)
-        profile["temp_units"] = "c"
+    profile = profile_to_c(profile)
     os.makedirs(profile_path, exist_ok=True)
     filepath = os.path.join(profile_path, profile["name"] + ".json")
     with open(filepath, "w+") as f:
@@ -2119,12 +2128,12 @@ def profile_for_display(profile):
         "name": str(profile.get("name") or ""),
         "data": [(float(t), float(x)) for (t, x) in profile["data"]],
     }
-    if profile.get("temp_units") != "c":
+    if profile_units(profile) == "f":
         out = convert_to_c(out)
-    if config.temp_scale == "f":
+    if display_scale() == "f":
         out = convert_to_f(out)
     out["data"] = sorted([t, x] for (t, x) in out["data"])
-    out["temp_units"] = config.temp_scale
+    out["temp_units"] = display_scale()
     return out
 
 
@@ -2591,7 +2600,7 @@ def add_temp_units(profile):
     this way folks can share profiles
     """
     profile["temp_units"] = "c"
-    if config.temp_scale == "f":
+    if display_scale() == "f":
         profile = convert_to_c(profile)
     return profile
 
@@ -2615,10 +2624,12 @@ def normalize_temp_units(profiles):
     normalized = []
     for profile in profiles:
         stored_units = profile.get("temp_units")
-        if stored_units == "c" and config.temp_scale == "f":
+        if isinstance(stored_units, str):
+            stored_units = stored_units.lower()
+        if stored_units == "c" and display_scale() == "f":
             profile = convert_to_f(profile)
             profile["temp_units"] = "f"
-        elif stored_units == "f" and config.temp_scale == "c":
+        elif stored_units == "f" and display_scale() == "c":
             profile = convert_to_c(profile)
             profile["temp_units"] = "c"
         normalized.append(profile)
@@ -2645,7 +2656,7 @@ def get_config():
         {
             "simulate": config.simulate,
             "version": __version__,
-            "temp_scale": config.temp_scale,
+            "temp_scale": display_scale(),
             "time_scale_slope": config.time_scale_slope,
             "time_scale_profile": config.time_scale_profile,
             "kwh_rate": config.kwh_rate,
