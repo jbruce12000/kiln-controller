@@ -2457,17 +2457,23 @@ def test_temp_sensor_real_hardware_spi(monkeypatch):
 
 def _slow_fsync_on(monkeypatch, thread_name, delay=0.4):
     """make the state file write slow, but only on the named thread (an
-    SD card that stalls one writer while the other goes straight through)"""
+    SD card that stalls one writer while the other goes straight through).
+    returns an Event that is set when that thread enters fsync, so a test
+    can wait for the stall to begin instead of guessing how long the
+    thread takes to get there (a fixed sleep failed on a busy CI runner)"""
     import threading
 
     real_fsync = os.fsync
+    entered = threading.Event()
 
     def fsync(fd):
         if threading.current_thread().name == thread_name:
+            entered.set()
             threading.Event().wait(delay)
         real_fsync(fd)
 
     monkeypatch.setattr(os, "fsync", fsync)
+    return entered
 
 
 def _running_oven(tmp_path, monkeypatch):
@@ -2488,7 +2494,7 @@ def test_stop_during_slow_save_is_not_undone(tmp_path, monkeypatch):
     import threading
 
     oven = _running_oven(tmp_path, monkeypatch)
-    _slow_fsync_on(monkeypatch, "slow-saver")
+    stalled = _slow_fsync_on(monkeypatch, "slow-saver")
     errors = []
 
     def tick_save():
@@ -2499,7 +2505,7 @@ def test_stop_during_slow_save_is_not_undone(tmp_path, monkeypatch):
 
     saver = threading.Thread(target=tick_save, name="slow-saver")
     saver.start()
-    time.sleep(0.1)  # the saver has taken its snapshot and is stalled
+    assert stalled.wait(5), "the saver never reached fsync"  # snapshot taken, now stalled
     oven.abort_run()
     saver.join()
 
@@ -2517,12 +2523,12 @@ def test_idle_tick_does_not_resume_a_firing_being_stopped(tmp_path, monkeypatch)
 
     oven = _running_oven(tmp_path, monkeypatch)
     oven.save_state()  # the RUNNING file an earlier tick left behind
-    _slow_fsync_on(monkeypatch, "stopper")
+    stalled = _slow_fsync_on(monkeypatch, "stopper")
     monkeypatch.setattr(oven_module().time, "sleep", lambda secs: None)
 
     stopper = threading.Thread(target=oven.abort_run, name="stopper")
     stopper.start()
-    time.sleep(0.1)  # reset() has run, the IDLE save is stalled
+    assert stalled.wait(5), "the stopper never reached fsync"  # reset() has run, IDLE save stalled
     assert oven.state == "IDLE"
     oven._run_once()
     stopper.join()
