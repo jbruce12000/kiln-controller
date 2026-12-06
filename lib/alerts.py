@@ -85,6 +85,12 @@ ALERTS = [
         "description": "A scheduled firing could not start when its time arrived.",
         "criticality": WARNING,
     },
+    {
+        "id": "config_limit_implausible",
+        "label": "A safety limit in config.py cannot work",
+        "description": "A limit such as the emergency shutoff is higher than the thermocouple can measure, so it could never trip. Often a temp_scale change that left the old numbers in place. The controller still runs; check config.py.",
+        "criticality": WARNING,
+    },
     # ---- info: normal lifecycle worth knowing about -------------------
     {
         "id": "run_started",
@@ -274,6 +280,7 @@ EVENT_ALERTS = {
     "restart_not_resumed",
     "scheduled_run_missed",
     "controller_restarted",
+    "config_limit_implausible",
 }
 
 
