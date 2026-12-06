@@ -29,6 +29,7 @@ class StubOven:
         self.state = "IDLE"
         self.run_sequence = 0
         self.ended_run_sequence = 0
+        self.end_reasons = {}
         self.idle_since = time.time()
 
     def set_ovenwatcher(self, watcher):
@@ -1019,6 +1020,63 @@ def test_parse_start_time_rejects_none():
         controller.parse_start_time(None)
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), True])
+def test_parse_start_time_rejects_non_finite_numbers(bad):
+    with pytest.raises(ValueError):
+        controller.parse_start_time(bad)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "NaN"])
+def test_parse_start_time_rejects_non_finite_strings(bad):
+    with pytest.raises(ValueError):
+        controller.parse_start_time(bad)
+
+
+@pytest.fixture
+def two_hour_profile(monkeypatch):
+    monkeypatch.setattr(
+        controller,
+        "find_profile",
+        lambda name: {"name": name, "data": [[0, 20], [3600, 500], [7200, 500]]},
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [-1, 121, float("nan"), float("inf"), "30", True, [5], {"a": 1}],
+)
+def test_api_schedule_rejects_bad_startat(scheduler, two_hour_profile, bad):
+    resp = controller.api_schedule(
+        {"profile": "cone-05-long-bisque", "start_time": time.time() + 3600, "startat": bad}
+    )
+    assert resp["success"] is False
+    assert "startat" in resp["error"]
+    assert scheduler.list() == []
+
+
+@pytest.mark.parametrize("good", [0, 30, 30.5, 120, None])
+def test_api_schedule_accepts_startat_within_the_profile(scheduler, two_hour_profile, good):
+    resp = controller.api_schedule(
+        {"profile": "cone-05-long-bisque", "start_time": time.time() + 3600, "startat": good}
+    )
+    assert resp["success"] is True
+    assert scheduler.list()[0]["startat"] == (good or 0)
+
+
+def test_api_schedule_startat_still_needs_to_be_numeric_when_duration_is_unknown(
+    scheduler, monkeypatch
+):
+    monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name})
+    resp = controller.api_schedule(
+        {"profile": "x", "start_time": time.time() + 3600, "startat": float("nan")}
+    )
+    assert resp["success"] is False
+    resp = controller.api_schedule(
+        {"profile": "x", "start_time": time.time() + 3600, "startat": 10}
+    )
+    assert resp["success"] is True
+
+
 def test_api_schedule(scheduler, monkeypatch):
     monkeypatch.setattr(controller, "find_profile", lambda name: {"name": name})
     future = time.time() + 3600
@@ -1078,6 +1136,33 @@ def test_api_list_schedules(scheduler, monkeypatch):
     resp = controller.api_list_schedules()
     assert resp["success"] is True
     assert len(resp["schedules"]) == 1
+
+
+def test_schedule_tick_rearms_after_an_exception(monkeypatch, scheduler):
+    """one exception in fire_due must not stop every later schedule"""
+    rearmed = []
+    monkeypatch.setattr(
+        controller.gevent, "spawn_later", lambda delay, fn: rearmed.append((delay, fn))
+    )
+
+    def boom():
+        raise RuntimeError("fire_due exploded")
+
+    monkeypatch.setattr(scheduler, "fire_due", boom)
+    controller.schedule_tick()
+    assert rearmed == [(config.schedule_poll_interval, controller.schedule_tick)]
+
+
+def test_schedule_tick_fires_due_runs_and_rearms(monkeypatch, scheduler):
+    rearmed = []
+    monkeypatch.setattr(
+        controller.gevent, "spawn_later", lambda delay, fn: rearmed.append((delay, fn))
+    )
+    fired = []
+    monkeypatch.setattr(scheduler, "fire_due", lambda: fired.append(True))
+    controller.schedule_tick()
+    assert fired == [True]
+    assert len(rearmed) == 1
 
 
 def test_fire_scheduled_run_idle(monkeypatch):
@@ -1195,6 +1280,7 @@ def test_fire_scheduled_run_chained_waits_for_actual_end(monkeypatch):
 
     # anchor ended, but the oven is still running something else
     monkeypatch.setattr(controller.oven, "ended_run_sequence", 5)
+    monkeypatch.setattr(controller.oven, "end_reasons", {5: "completed"})
     monkeypatch.setattr(controller.oven, "state", "RUNNING")
     assert controller.fire_scheduled_run(entry) is False
 
@@ -1222,6 +1308,8 @@ def test_fire_scheduled_run_chained_after_schedule(monkeypatch, scheduler):
     )
     monkeypatch.setattr(controller.oven, "state", "IDLE")
     monkeypatch.setattr(controller.oven, "idle_since", time.time() - 120)
+    monkeypatch.setattr(controller.oven, "ended_run_sequence", 1)
+    monkeypatch.setattr(controller.oven, "end_reasons", {1: "completed"})
     monkeypatch.setattr(controller.ovenWatcher, "record", lambda profile: None)
     anchor = scheduler.add("cone-05-long-bisque", time.time() + 3600)
     entry = {
@@ -1287,7 +1375,7 @@ def test_chained_firing_waits_for_real_end_end_to_end(monkeypatch, tmp_path):
     assert sched.list()[0]["status"] == "waiting"
 
     # the anchor actually ends (completion or catch-up stretch both land here)
-    real.abort_run()
+    real.abort_run(reason="completed")
     assert real.ended_run_sequence == 1
 
     # still inside the chain buffer: not fired yet
@@ -1300,6 +1388,116 @@ def test_chained_firing_waits_for_real_end_end_to_end(monkeypatch, tmp_path):
     runs = sched.list()
     assert runs[0]["fired"] is True
     assert runs[0]["status"] == "fired"
+
+
+@pytest.mark.parametrize(
+    "reason", ["stopped", "too many thermocouple errors", "temperature too high", None]
+)
+def test_chained_firing_is_skipped_when_the_anchor_run_did_not_complete(
+    monkeypatch, scheduler, reason
+):
+    # a failed or stopped firing must not be followed by an unattended one
+    alerts = []
+    scheduler.alert_emit = lambda alert_id, context=None: alerts.append((alert_id, context))
+    scheduler.fire_callback = controller.fire_scheduled_run
+    started = []
+    monkeypatch.setattr(controller, "start_run", lambda *a, **k: started.append(a) or True)
+    monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "idle_since", time.time() - 120)
+    monkeypatch.setattr(controller.oven, "ended_run_sequence", 5)
+    monkeypatch.setattr(controller.oven, "end_reasons", {} if reason is None else {5: reason})
+    entry = scheduler.add("cone-05-long-bisque", time.time() + 600, chain_after="run:5")
+
+    scheduler.fire_due()
+
+    assert started == []
+    run = scheduler.list()[0]
+    assert run["id"] == entry["id"]
+    assert run["fired"] is True
+    assert run["status"] == "skipped"
+    assert [a[0] for a in alerts] == ["scheduled_run_missed"]
+    assert "run 5" in alerts[0][1]["reason"]
+
+
+def test_chained_firing_is_skipped_when_the_anchor_schedule_was_skipped(monkeypatch, scheduler):
+    scheduler.fire_callback = controller.fire_scheduled_run
+    started = []
+    monkeypatch.setattr(controller, "start_run", lambda *a, **k: started.append(a) or True)
+    monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "idle_since", time.time() - 120)
+    anchor = scheduler.add("cone-05-long-bisque", time.time() + 3600)
+    scheduler.mark_fired(anchor, status="skipped")
+    scheduler.add("cone-05-long-bisque", time.time() + 7200, chain_after="sched:" + anchor["id"])
+
+    scheduler.fire_due()
+
+    assert started == []
+    assert scheduler.list()[1]["status"] == "skipped"
+
+
+def test_chained_firing_after_a_schedule_is_skipped_when_its_run_aborted(monkeypatch, scheduler):
+    scheduler.fire_callback = controller.fire_scheduled_run
+    started = []
+    monkeypatch.setattr(controller, "start_run", lambda *a, **k: started.append(a) or True)
+    monkeypatch.setattr(controller.oven, "state", "IDLE")
+    monkeypatch.setattr(controller.oven, "idle_since", time.time() - 120)
+    monkeypatch.setattr(controller.oven, "ended_run_sequence", 1)
+    monkeypatch.setattr(controller.oven, "end_reasons", {1: "heat rate too low"})
+    anchor = scheduler.add("cone-05-long-bisque", time.time() - 3600)
+    scheduler.mark_fired(anchor)
+    scheduler.add("cone-05-long-bisque", time.time() + 7200, chain_after="sched:" + anchor["id"])
+
+    scheduler.fire_due()
+
+    assert started == []
+    assert scheduler.list()[1]["status"] == "skipped"
+
+
+def test_chained_firing_waits_while_the_anchor_schedule_run_is_still_going(monkeypatch, scheduler):
+    scheduler.fire_callback = controller.fire_scheduled_run
+    monkeypatch.setattr(controller, "start_run", lambda *a, **k: True)
+    monkeypatch.setattr(controller.oven, "state", "RUNNING")
+    monkeypatch.setattr(controller.oven, "end_reasons", {})
+    anchor = scheduler.add("cone-05-long-bisque", time.time() - 3600)
+    scheduler.mark_fired(anchor)
+    scheduler.add("cone-05-long-bisque", time.time() + 7200, chain_after="sched:" + anchor["id"])
+
+    scheduler.fire_due()
+
+    assert scheduler.list()[1]["fired"] is False
+    assert scheduler.list()[1]["status"] == "waiting"
+
+
+def test_chained_firing_is_skipped_after_a_real_abort_end_to_end(monkeypatch, tmp_path):
+    import json as _json
+    import lib.scheduler as schedmod
+    from lib.oven import Oven, Profile
+
+    monkeypatch.setattr(config, "automatic_restarts", False)
+    sched = schedmod.Scheduler(state_file=str(tmp_path / "schedules.json"))
+    sched.fire_callback = controller.fire_scheduled_run
+    monkeypatch.setattr(controller, "scheduler", sched)
+    real = Oven()
+    monkeypatch.setattr(controller, "oven", real)
+    monkeypatch.setattr(
+        controller,
+        "find_profile",
+        lambda name: {"name": name, "data": [[0, 200], [600, 200]], "temp_units": "c"},
+    )
+    monkeypatch.setattr(config, "schedule_chain_buffer", 0)
+    real.run_profile(
+        Profile(_json.dumps({"name": "p", "data": [[0, 200], [600, 200]]})),
+        startat=0,
+        allow_seek=False,
+    )
+    sched.add("p", time.time() + 600, chain_after="run:1")
+
+    real.abort_run(reason="too many thermocouple errors")
+    monkeypatch.setattr(real, "idle_since", time.time() - 120)
+    sched.fire_due()
+
+    assert real.state == "IDLE"
+    assert sched.list()[0]["status"] == "skipped"
 
 
 def test_start_run_converts_legacy_fahrenheit_profile(monkeypatch):

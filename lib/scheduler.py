@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -8,6 +9,10 @@ import uuid
 import config
 
 log = logging.getLogger(__name__)
+
+# minutes a scheduled run may start after its time. config.schedule_max_late
+# overrides this; the fallback covers a config.py that predates the setting.
+DEFAULT_MAX_LATE = 60
 
 
 class Scheduler(object):
@@ -27,20 +32,45 @@ class Scheduler(object):
         self.load()
 
     def load(self):
-        """read scheduled runs from disk"""
+        """read scheduled runs from disk. a file that is not a list of
+        schedules is kept as <state_file>.corrupt (so the next save does
+        not overwrite it) and the scheduler starts empty."""
         try:
             with open(self.state_file) as infile:
-                self.schedules = json.load(infile)
-        except (IOError, ValueError):
+                schedules = json.load(infile)
+            if not isinstance(schedules, list):
+                raise ValueError("expected a list of schedules")
+            self.schedules = schedules
+        except FileNotFoundError:
             self.schedules = []
+        except ValueError as e:
+            self.schedules = []
+            corrupt = self.state_file + ".corrupt"
+            log.error(
+                "SCHEDULES LOST: %s is not valid (%s), every pending scheduled run is "
+                "gone. the file is kept as %s" % (self.state_file, e, corrupt)
+            )
+            try:
+                os.replace(self.state_file, corrupt)
+            except OSError as e2:
+                log.error("could not keep the corrupt file as %s: %s" % (corrupt, e2))
+        except IOError as e:
+            self.schedules = []
+            log.error("could not read %s, starting with no schedules: %s" % (self.state_file, e))
 
     def save(self):
-        """write scheduled runs to disk so they survive a reboot"""
+        """write scheduled runs to disk so they survive a reboot. the file
+        is replaced atomically so a crash or power cut mid-write cannot
+        leave a torn file that loses every pending schedule."""
         dirname = os.path.dirname(self.state_file)
         if dirname and not os.path.isdir(dirname):
             os.makedirs(dirname)
-        with open(self.state_file, "w") as outfile:
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w") as outfile:
             json.dump(self.schedules, outfile, indent=4, ensure_ascii=False)
+            outfile.flush()
+            os.fsync(outfile.fileno())
+        os.replace(tmp, self.state_file)
 
     def add(self, profile, start_time, startat=0, chain_after=None):
         """schedule a firing of the given profile at start_time
@@ -94,17 +124,43 @@ class Scheduler(object):
 
     def pending(self, now=None):
         """scheduled runs which should be (re)attempted. a plain run is
-        pending once its start time arrives. a chained run is pending
-        immediately; its start_time is only an estimate, and the fire
-        callback decides when the firing it follows really ends."""
+        pending once its start time arrives, unless it is overdue by more
+        than config.schedule_max_late minutes (the process was down, or
+        the clock jumped): that run is skipped instead of started with
+        nobody expecting it. a chained run is pending immediately; its
+        start_time is only an estimate, and the fire callback decides
+        when the firing it follows really ends."""
         now = time.time() if now is None else now
+        max_late = getattr(config, "schedule_max_late", DEFAULT_MAX_LATE) * 60
         pending = []
+        too_late = []
         with self.lock:
             for entry in self.schedules:
-                if not entry.get("fired") and (
-                    entry.get("chain_after") or entry["start_time"] <= now
-                ):
+                if entry.get("fired"):
+                    continue
+                if entry.get("chain_after"):
                     pending.append(entry)
+                    continue
+                try:
+                    late = now - float(entry["start_time"])
+                    if not math.isfinite(late):
+                        raise ValueError("start_time is not finite")
+                except (KeyError, TypeError, ValueError):
+                    too_late.append((entry, "its start time is missing or not a number"))
+                    continue
+                if late < 0:
+                    continue
+                if max_late and late > max_late:
+                    reason = "it is %d minutes late, more than the %d minute limit" % (
+                        late // 60,
+                        max_late // 60,
+                    )
+                    too_late.append((entry, reason))
+                    continue
+                pending.append(entry)
+        # outside the lock: skipping saves, and the lock is not reentrant
+        for entry, reason in too_late:
+            self.skip(entry, reason)
         return pending
 
     def mark_waiting(self, entry):
@@ -135,7 +191,8 @@ class Scheduler(object):
         returns True if the run started, False if it could not (oven busy,
         anchor firing not finished, profile missing, etc). a plain run
         that cannot fire is marked skipped; a chained run waits and is
-        retried on the next poll."""
+        retried on the next poll. a callback that returns a string gives
+        up on the run for good, chained or not: the string is the reason."""
         started = False
         if self.fire_callback:
             try:
@@ -144,24 +201,33 @@ class Scheduler(object):
                 log.error("error firing schedule %s: %s" % (entry["id"], e))
         else:
             log.error("no fire_callback set, not firing schedule %s" % entry["id"])
-        if started:
+        if isinstance(started, str):
+            self.skip(entry, started)
+        elif started:
             self.mark_fired(entry, fired=True, status="fired")
         elif entry.get("chain_after"):
             self.mark_waiting(entry)
         else:
-            self.mark_fired(entry, fired=True, status="skipped")
-            if self.alert_emit:
-                try:
-                    self.alert_emit(
-                        "scheduled_run_missed",
-                        context={
-                            "profile": entry.get("profile"),
-                            "schedule_id": entry.get("id"),
-                            "start_time": entry.get("start_time"),
-                        },
-                    )
-                except Exception as e:
-                    log.error("could not emit scheduled_run_missed: %s" % e)
+            self.skip(entry, "it could not be started when its time arrived")
+
+    def skip(self, entry, reason):
+        """give up on a scheduled run for good: mark it skipped and raise
+        scheduled_run_missed so someone knows it did not happen"""
+        log.error("schedule %s (%s) skipped: %s" % (entry.get("id"), entry.get("profile"), reason))
+        self.mark_fired(entry, fired=True, status="skipped")
+        if self.alert_emit:
+            try:
+                self.alert_emit(
+                    "scheduled_run_missed",
+                    context={
+                        "profile": entry.get("profile"),
+                        "schedule_id": entry.get("id"),
+                        "start_time": entry.get("start_time"),
+                        "reason": reason,
+                    },
+                )
+            except Exception as e:
+                log.error("could not emit scheduled_run_missed: %s" % e)
 
     def fire_due(self):
         """attempt to fire every scheduled run whose time has arrived"""
