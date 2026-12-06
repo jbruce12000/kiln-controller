@@ -1682,10 +1682,18 @@ def reload_config_module():
 def save_config(text):
     """validate and write config.py, then reload the config module so
     the running process uses the new values. if the reload fails the
-    previous config is restored and the reload is retried."""
+    previous config is restored and the reload is retried. the file
+    being replaced is first copied to config.py.bak, so a save that is
+    valid but wrong can still be undone by hand."""
     compile(text, "config.py", "exec")
     with open(config.__file__, "r") as f:
         original = f.read()
+    try:
+        with open(config.__file__ + ".bak", "w") as f:
+            f.write(original)
+    except OSError as e:
+        # a missing backup must not stop a save the user asked for
+        log.warning("could not write config.py.bak: %s" % e)
     with open(config.__file__, "w") as f:
         f.write(text)
     try:

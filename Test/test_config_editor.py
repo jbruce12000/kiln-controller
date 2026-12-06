@@ -299,3 +299,50 @@ def test_post_restart_greenlet_execs_process(fake_config, spawn_log, monkeypatch
 
     assert len(execv_calls) == 1
     assert execv_calls[0][0] == sys.executable
+
+
+########################################################################
+# a copy of the old config.py is kept after a good save
+########################################################################
+
+
+def backup_path(path):
+    return path.with_name(path.name + ".bak")
+
+
+def test_save_config_keeps_the_previous_file_as_a_backup(fake_config):
+    module, path = fake_config
+    controller.save_config(edit_rate(CONFIG_TMPL, 1.234))
+    backup = backup_path(path)
+    assert backup.exists()
+    assert backup.read_text() == CONFIG_TMPL
+    assert "kwh_rate = 1.234" in path.read_text()
+
+
+def test_save_config_backup_holds_the_last_good_file_not_the_first(fake_config):
+    module, path = fake_config
+    first = edit_rate(CONFIG_TMPL, 1.1)
+    controller.save_config(first)
+    controller.save_config(edit_rate(CONFIG_TMPL, 2.2))
+    assert backup_path(path).read_text() == first
+
+
+def test_save_config_syntax_error_leaves_no_backup(fake_config):
+    module, path = fake_config
+    with pytest.raises(SyntaxError):
+        controller.save_config("kwh_rate = = = 1\n")
+    assert not backup_path(path).exists()
+
+
+def test_save_config_still_saves_when_the_backup_cannot_be_written(fake_config, monkeypatch):
+    module, path = fake_config
+    real_open = open
+
+    def refuse_bak(file, *args, **kwargs):
+        if str(file).endswith(".bak"):
+            raise OSError("read-only file system")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse_bak)
+    controller.save_config(edit_rate(CONFIG_TMPL, 3.3))
+    assert module.kwh_rate == 3.3
