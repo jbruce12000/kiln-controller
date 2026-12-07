@@ -53,6 +53,7 @@ except ValueError as e:
     sys.exit("config.py: %s" % e)
 from oven import SimulatedOven, RealOven, Profile, OvenBusyError, END_COMPLETED
 from ovenWatcher import OvenWatcher
+from config_check import emit_limit_alerts
 from scheduler import Scheduler
 from tuner import Tuner, DEFAULT_METHOD, ZN_TABLES, check_target
 from alerts import (
@@ -1539,6 +1540,13 @@ def find_profile(wanted):
     return None
 
 
+def check_config_limits():
+    """raise an alert for a limit in config.py that cannot work, such as an
+    emergency shutoff above what the thermocouple can measure. alert only:
+    the controller keeps running. returns how many alerts were raised."""
+    return emit_limit_alerts(config, alert_manager)
+
+
 def start_run(wanted, startat=0, allow_seek=None):
     """
     start a kiln run of the wanted profile. startat is in minutes.
@@ -1587,6 +1595,7 @@ def start_run(wanted, startat=0, allow_seek=None):
     oven.run_profile(profile, startat=startat, allow_seek=allow_seek)
     ovenWatcher.record(profile)
     alert_manager.emit("run_started", context={"profile": wanted, "startat_minutes": startat})
+    check_config_limits()
     return True
 
 
@@ -2949,6 +2958,7 @@ def main():
     alert_manager.emit(
         "controller_restarted", context={"simulate": bool(config.simulate), "port": port}
     )
+    check_config_limits()
 
     # run the scheduled runs background loop. this is a gevent greenlet
     # that yields to the hub, so it must NOT use blocking time.sleep.
