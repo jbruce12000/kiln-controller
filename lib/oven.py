@@ -866,12 +866,18 @@ class Oven(threading.Thread):
 
     def state_file_is_old(self):
         '''True if the state file is older than the restart window,
-        cannot be opened or does not exist'''
+        cannot be opened or does not exist. A file newer than the clock
+        counts as old: a Pi without a real-time clock can boot on its last
+        saved time, so the real age is unknown and a days-old firing must
+        not resume.'''
         if os.path.isfile(config.automatic_restart_state_file):
             state_age = os.path.getmtime(config.automatic_restart_state_file)
             minutes = (time.time() - state_age) / 60
-            if minutes <= settings.automatic_restart_window:
+            if 0 <= minutes <= settings.automatic_restart_window:
                 return False
+            if minutes < 0:
+                log.warning("restart state file is %.0f minutes in the future: the clock is "
+                            "behind, so it is treated as too old to resume" % -minutes)
         return True
 
     def save_automatic_restart_state(self, force=False):
@@ -879,15 +885,32 @@ class Oven(threading.Thread):
         # to spare the SD card.
         if not settings.automatic_restarts:
             return False
-        now = time.time()
-        if not force and now - self.last_state_save < STATE_SAVE_INTERVAL:
-            return False
-        self.last_state_save = now
+        # Under the oven lock: the snapshot and the write happen together, so
+        # a periodic save that saw RUNNING can never land after a Stop's IDLE
+        # save (abort_run holds the same lock from reset() to its save).
+        with self.lock:
+            now = time.time()
+            if not force and now - self.last_state_save < STATE_SAVE_INTERVAL:
+                return False
+            self.last_state_save = now
+            try:
+                self.save_state()
+            except OSError as e:
+                log.error("could not save state: %s" % e)
+                if self.state not in ("RUNNING", "PAUSED"):
+                    self.discard_restart_state()
+            return True
+
+    def discard_restart_state(self):
+        '''the firing ended but its IDLE state could not be written: remove the
+        old file so a reboot cannot resume a firing that was stopped'''
         try:
-            self.save_state()
+            os.remove(config.automatic_restart_state_file)
+            log.warning("removed the restart state file so the stopped firing cannot resume")
+        except FileNotFoundError:
+            pass
         except OSError as e:
-            log.error("could not save state: %s" % e)
-        return True
+            log.error("could not remove the restart state file either: %s" % e)
 
     def read_state_file(self):
         try:
