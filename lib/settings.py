@@ -36,6 +36,21 @@ CT_CHANNELS = [["diff_0_1", "A0 - A1 (differential, recommended)"], ["diff_2_3",
 ACTION_OPTIONS = [["notify", "Alert only, keep firing"], ["stop", "Alert and stop the firing"]]
 # the MAX6675 cannot read above 1023.75C
 MAX6675_MAX_C = 1023.0
+# the highest temperature each thermocouple type is specified for, and the
+# boards that read less than their thermocouple can
+TC_MAX_C = {"B": 1820.0, "E": 1000.0, "J": 1200.0, "K": 1372.0, "N": 1300.0, "R": 1768.0, "S": 1768.0, "T": 400.0}
+BOARD_MAX_C = {"max6675": MAX6675_MAX_C, "max31855": 1350.0, "max31865": 850.0}
+
+
+def sensor_max_c(board, tc):
+    '''highest temperature the sensor can report: an emergency shutoff above it
+    can never trip'''
+    if board in ("max31855", "max6675"):
+        tc = "K"   # these chips only linearize K
+    m = 850.0 if board == "max31865" else TC_MAX_C.get(str(tc).upper(), TC_MAX_C["K"])
+    return min(m, BOARD_MAX_C.get(board, m))
+
+
 # warn when a schedule comes this close to a limit
 LIMIT_MARGIN_C = 50.0
 CT_RANGES = [[4.096, "+/-4.096 V"], [2.048, "+/-2.048 V (for 1 V CTs)"], [1.024, "+/-1.024 V"], [0.512, "+/-0.512 V"]]
@@ -526,6 +541,22 @@ class Settings(object):
                 v = delta_from_display(v, scale)
             # range checks in display units were done in coerce
             new[key] = v
+
+        # an emergency shutoff above what the sensor can read can never trip
+        # (usually a Fahrenheit number typed into a Celsius setting)
+        sensor_keys = ("emergency_shutoff_temp", "sensor_board", "thermocouple_type")
+        if any(k in new for k in sensor_keys):
+            board = new.get("sensor_board", self._values.get("sensor_board"))
+            tc = new.get("thermocouple_type", self._values.get("thermocouple_type", "K"))
+            shutoff = new.get("emergency_shutoff_temp", self._values.get("emergency_shutoff_temp"))
+            top = sensor_max_c(board, tc)
+            if shutoff is not None and shutoff > top:
+                errors["emergency_shutoff_temp"] = (
+                    "Emergency shutoff temperature: %d°%s is above the most this sensor can read "
+                    "(%d°%s), so it could never trip. Set it lower." % (
+                        round(to_display(shutoff, scale)), scale.upper(), round(to_display(top, scale)), scale.upper()))
+                for k in sensor_keys:
+                    new.pop(k, None)
 
         if "pid_ki" in new and new["pid_ki"] <= 0:
             errors["pid_ki"] = "Ki must be greater than 0"

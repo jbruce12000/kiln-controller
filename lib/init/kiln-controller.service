@@ -22,6 +22,8 @@ ExecStart=@DIR@/venv/bin/python @DIR@/kiln-controller.py
 # remember why the service stopped (e.g. "watchdog"), for the alert sent
 # when the firing resumes
 ExecStopPost=-/bin/sh -c 'echo "$SERVICE_RESULT $(date +%%s)" > @DIR@/storage/last-exit'
+# elements off even if the process was killed before its own exit handler ran
+ExecStopPost=-@DIR@/venv/bin/python @DIR@/tools/pins-off.py
 # the web UI's "restart controller" and software update exit and rely on this
 Restart=always
 RestartSec=5
