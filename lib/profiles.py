@@ -12,6 +12,7 @@ config.temp_scale.
 '''
 import datetime
 import json
+import math
 import logging
 import os
 import re
@@ -27,6 +28,11 @@ NAME_RE = re.compile(r'^[\w][\w .()+#,&\'-]{0,63}$', re.UNICODE)
 AMBIENT_C = 20.0
 
 
+# no thermocouple reads above 1820C (type B); below -50C is a typo
+MIN_TEMP_C = -50
+MAX_TEMP_C = 1820
+
+
 class ProfileError(Exception):
     pass
 
@@ -40,6 +46,13 @@ class Profile():
         self.data = sorted(data)
         if len(self.data) < 2:
             raise ProfileError("a profile needs at least two points")
+        # NaN, infinity and negative times would be stored and run (temperatures
+        # are range checked when a profile is saved or imported)
+        for i, (t, temp) in enumerate(self.data):
+            if not (math.isfinite(t) and math.isfinite(temp)):
+                raise ProfileError("point %d is not a number" % (i + 1))
+            if t < 0:
+                raise ProfileError("point %d has a negative time" % (i + 1))
         # time must strictly increase or the slope math divides by zero
         for i in range(1, len(self.data)):
             if self.data[i][0] <= self.data[i - 1][0]:
@@ -219,6 +232,10 @@ class ProfileStore(object):
         data = convert_profile_data(data, units, "c")
         data = [[round(t), round(temp, 2)] for (t, temp) in data]
         Profile({"name": name, "data": data})  # validates points
+        for i, (t, temp) in enumerate(data):
+            if not MIN_TEMP_C <= temp <= MAX_TEMP_C:
+                raise ProfileError("point %d: %g°C is outside %d to %d°C (a Fahrenheit value in a Celsius profile?)" % (
+                    i + 1, temp, MIN_TEMP_C, MAX_TEMP_C))
 
         with self.lock:
             existing = self.find(name)
