@@ -797,15 +797,21 @@ class Oven(threading.Thread):
             self.scheduled = s
             self.start_scheduled()
         else:
-            log.info("dropping scheduled start of %s, missed while powered off" % s.get("profile"))
+            missed = (now - s.get("start_at", 0)) / 60
+            msg = ("The delayed start of %s was missed: the controller was off when it was due "
+                   "(%d minutes ago). Start it again if you still want it." % (s.get("profile"), missed))
+            log.warning(msg)
+            notifier.send("Scheduled firing missed", msg, urgent=True, key="sched-missed")
+            self.last_error = msg
             self.clear_schedule()
 
     def start_scheduled(self):
         s = self.scheduled
         profile = self.store.get_profile(s["profile"])
         if profile is None:
-            self.last_error = "scheduled profile %s no longer exists" % s["profile"]
+            self.last_error = "Scheduled firing not started: profile %s no longer exists" % s["profile"]
             log.error(self.last_error)
+            notifier.send("Scheduled firing not started", self.last_error, urgent=True, key="sched-blocked")
             self.clear_schedule()
             self.state = "IDLE"
             return
@@ -958,11 +964,11 @@ class Oven(threading.Thread):
             return True
 
     def discard_restart_state(self):
-        '''the firing ended but its IDLE state could not be written: remove the
-        old file so a reboot cannot resume a firing that was stopped'''
+        '''remove the restart state file so a reboot cannot resume a firing
+        that was stopped, or report the same unresumed firing again'''
         try:
             os.remove(config.automatic_restart_state_file)
-            log.warning("removed the restart state file so the stopped firing cannot resume")
+            log.warning("removed the restart state file")
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -995,7 +1001,12 @@ class Oven(threading.Thread):
         startat = d["runtime"] / 60
         profile = self.store.get_profile(d.get("profile"))
         if profile is None:
-            log.error("automatic restart: profile %s not found" % d.get("profile"))
+            msg = ("%s was running when the controller stopped, but it cannot be resumed: "
+                   "the profile no longer exists. Check the kiln." % d.get("profile"))
+            log.error(msg)
+            notifier.send("Firing not resumed", msg, urgent=True, key="not-resumed")
+            self.last_error = msg
+            self.discard_restart_state()
             return
         allow, cause = self.note_unexpected_restart()
         if not allow:
@@ -1069,8 +1080,38 @@ class Oven(threading.Thread):
             time.sleep(0.5)
         if self.should_i_automatic_restart():
             self.automatic_restart()
-        elif self.state == "IDLE":
-            self.load_schedule()
+        else:
+            self.report_unresumed_firing()
+            if self.state == "IDLE":
+                self.load_schedule()
+
+    def report_unresumed_firing(self):
+        '''a firing was on when the controller stopped, but it will not be
+        resumed (outage longer than the restart window, a clock that is behind,
+        or automatic restarts off). Say so once, instead of only logging it,
+        then remove the state file so the next boot does not repeat it.'''
+        path = config.automatic_restart_state_file
+        if not os.path.isfile(path):
+            return
+        d = self.read_state_file()
+        if not d or d.get("state") not in ("RUNNING", "PAUSED"):
+            return
+        name = d.get("profile") or "The firing"
+        if not settings.automatic_restarts:
+            why = "automatic restarts are turned off"
+        else:
+            minutes = (time.time() - os.path.getmtime(path)) / 60
+            if minutes < 0:
+                why = "the clock is behind the saved state, so how long it was off is unknown"
+            else:
+                why = "it was off for about %d minutes, longer than the %d minute restart window" % (
+                    minutes, settings.automatic_restart_window)
+        msg = ("%s was %s when the controller stopped and was not resumed: %s. "
+               "Check the kiln before starting again." % (name, d["state"].lower(), why))
+        log.error(msg)
+        notifier.send("Firing not resumed", msg, urgent=True, key="not-resumed")
+        self.last_error = msg
+        self.discard_restart_state()
 
     def run(self):
         try:
