@@ -202,11 +202,16 @@ class Oven(threading.Thread):
 
     # ------------------------------------------------------------------
     # time helpers (overridden by the simulator)
+    # All firing timing (schedule runtime, PID, safety windows, heat rate) runs
+    # on the monotonic clock: a daylight saving change or an NTP step (a Pi
+    # without a real-time clock jumps hours when it syncs) must not repeat,
+    # skip or freeze part of a firing. Wall time (time.time()) is only used
+    # for timestamps people read and for scheduled starts.
     def clock(self):
-        return time.time()
+        return time.monotonic()
 
     def pid_now(self):
-        return datetime.datetime.now()
+        return time.monotonic()
 
     def current_temp(self):
         '''median sensor temperature + calibration offset (C), or None'''
@@ -303,7 +308,8 @@ class Oven(threading.Thread):
         self.output_level = 0.0
 
     def get_start_time(self):
-        return datetime.datetime.now() - datetime.timedelta(milliseconds=self.runtime * 1000)
+        '''monotonic time the schedule would have started at, given runtime'''
+        return time.monotonic() - self.runtime
 
     def kiln_must_catch_up(self):
         '''shift the whole schedule forward in time by one time_step
@@ -330,10 +336,7 @@ class Oven(threading.Thread):
             self.catching_up = False
 
     def update_runtime(self):
-        runtime_delta = datetime.datetime.now() - self.start_time
-        if runtime_delta.total_seconds() < 0:
-            runtime_delta = datetime.timedelta(0)
-        self.runtime = runtime_delta.total_seconds()
+        self.runtime = max(0.0, time.monotonic() - self.start_time)
 
     def update_target_temp(self):
         self.target = self.profile.get_target_temperature(self.runtime)
@@ -1162,17 +1165,16 @@ class SimulatedOven(Oven):
         return self.sim_time
 
     def pid_now(self):
-        return datetime.datetime.fromtimestamp(self.sim_time)
+        return self.sim_time
 
-    # runtime is in sped up time, start_time is actual time of day
+    # runtime is in sped up time, start_time is real time (unchanged from the
+    # datetime version: the simulator's timing is tuned to it, and no
+    # elements are switched, so clock steps do not matter here)
     def get_start_time(self):
-        return datetime.datetime.now() - datetime.timedelta(milliseconds=self.runtime * 1000 / self.speedup_factor)
+        return time.time() - self.runtime / self.speedup_factor
 
     def update_runtime(self):
-        runtime_delta = datetime.datetime.now() - self.start_time
-        if runtime_delta.total_seconds() < 0:
-            runtime_delta = datetime.timedelta(0)
-        self.runtime = runtime_delta.total_seconds() * self.speedup_factor
+        self.runtime = max(0.0, time.time() - self.start_time) * self.speedup_factor
 
     def heating_energy(self, pid):
         # using pid here simulates the element being on for
@@ -1315,7 +1317,7 @@ class PID():
         self.ki = ki
         self.kp = kp
         self.kd = kd
-        self.lastNow = datetime.datetime.now()
+        self.lastNow = None   # seconds from a steady clock (or a datetime)
         self.iterm = 0
         self.lastErr = 0
         self.lastInput = None
@@ -1325,7 +1327,12 @@ class PID():
     # 100 at the end, outside config.pid_control_window it is plain
     # on/off control.
     def compute(self, setpoint, ispoint, now):
-        timeDelta = (now - self.lastNow).total_seconds()
+        if self.lastNow is None:
+            timeDelta = 0.0
+        else:
+            timeDelta = now - self.lastNow
+            if isinstance(timeDelta, datetime.timedelta):
+                timeDelta = timeDelta.total_seconds()
 
         window_size = 100
 
@@ -1369,7 +1376,7 @@ class PID():
             output = 0
 
         self.pidstats = {
-            'time': time.mktime(now.timetuple()),
+            'time': time.time(),   # wall time, for logs and the UI
             'timeDelta': timeDelta,
             'setpoint': setpoint,
             'ispoint': ispoint,
