@@ -311,6 +311,7 @@ class Oven(threading.Thread):
             self.reset()
             self.clear_schedule()
             self.last_error = None
+            self.cool_watch = None   # a new firing replaces any pending "cooled" alert
             self.startat = runtime
             self.runtime = runtime
             self.run_start_runtime = runtime
@@ -326,9 +327,11 @@ class Oven(threading.Thread):
 
     def abort_run(self, reason="stopped by user"):
         with self.lock:
+            ended_profile = None
             if self.state in ("RUNNING", "PAUSED"):
                 self.notify_run_end(reason)
                 self.record_run(reason)
+                ended_profile = self.profile.name if self.profile else "The firing"
             if self.state == "TUNING" and self.autotuner and not self.autotuner.finished:
                 self.autotuner.fail(reason)
                 self.last_autotune = self.autotuner.status()
@@ -337,6 +340,25 @@ class Oven(threading.Thread):
             self.reset()
             self.output_off()
             self.save_automatic_restart_state(force=True)
+            if ended_profile:
+                self.arm_cooled_alert(ended_profile)
+
+    # ------------------------------------------------------------------
+    # "kiln has cooled" alert: tells members when they can open and unload
+    def arm_cooled_alert(self, name):
+        self.cool_watch = None
+        temp = self.current_temp()
+        if settings.notify_cooled and temp is not None and temp > settings.cooled_temp:
+            self.cool_watch = name
+
+    def check_cooled(self, temp):
+        name = getattr(self, "cool_watch", None)
+        if not name or temp is None or temp > settings.cooled_temp:
+            return
+        self.cool_watch = None
+        scale = settings.temp_scale
+        notifier.send("Kiln cooled", "%s: the kiln is down to %d°%s and can be opened." % (
+            name, round(to_display(temp, scale)), scale.upper()), key="cooled-%s" % time.time())
 
     def pause(self):
         with self.lock:
@@ -1202,6 +1224,7 @@ class Oven(threading.Thread):
                 secs, self.pending_relay_test = self.pending_relay_test, 0
                 self.relay_test(secs)
                 return
+            self.check_cooled(temp)
             self.output_off()
             self.idle_wait()
             return

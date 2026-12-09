@@ -206,6 +206,9 @@ SCHEMA = [
     ("Notifications", "pushover_user", "str", "Pushover user key", {"maxlen": 64}),
     ("Notifications", "pushover_token", "password", "Pushover app token", {}),
     ("Notifications", "notify_on_complete", "bool", "Also notify when a firing finishes or starts", {}),
+    ("Notifications", "notify_cooled", "bool", "Notify when the kiln has cooled after a firing", {}),
+    ("Notifications", "cooled_temp", "temp", "Cooled means at or below",
+        {"help": "After a firing ends (finished or stopped), one alert is sent when the kiln gets down to this temperature."}),
 
     ("Errors", "ignore_temp_too_high", "bool", "Ignore emergency temperature", {}),
     ("Errors", "ignore_tc_lost_connection", "bool", "Ignore: thermocouple not connected", {}),
@@ -387,6 +390,8 @@ def defaults_from_config(cfg=config):
         "pushover_user": str(g("pushover_user", "")),
         "pushover_token": str(g("pushover_token", "")),
         "notify_on_complete": bool(g("notify_on_complete", True)),
+        "notify_cooled": bool(g("notify_cooled", True)),
+        "cooled_temp": temp("cooled_temp", 50.0),
     }
     for (_, key, kind, _, _) in SCHEMA:
         if key.startswith("ignore_"):
