@@ -19,8 +19,8 @@ def test_sensor_max(board, tc, top):
 
 @pytest.fixture
 def celsius(monkeypatch, tmp_path):
-    import settings as settings_mod
-    monkeypatch.setattr(settings_mod, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    # never write the real storage/settings.json
+    monkeypatch.setattr(settings, "_path", str(tmp_path / "settings.json"))
     for k, v in {"temp_scale": "c", "sensor_board": "max31856", "thermocouple_type": "K",
                  "emergency_shutoff_temp": 1288.0}.items():
         monkeypatch.setitem(settings._values, k, v)
