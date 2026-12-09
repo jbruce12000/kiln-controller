@@ -137,6 +137,10 @@ SCHEMA = [
         {"help": "No trustworthy reading: elements held off and the schedule waits, alert after 30 seconds, "
                  "stop the firing if readings are still missing after the wait above."}),
     ("Safety", "behind_schedule_minutes", "int", "Alert when behind schedule for (minutes)", {"min": 5, "max": 600}),
+    ("Safety", "behind_schedule_stop_hours", "float", "Stop when too cold to keep up for (hours, 0 = never)",
+        {"min": 0, "max": 48,
+         "help": "A kiln that cannot heat fast enough (a dead element) would otherwise wait for itself forever. "
+                 "Only waiting to heat counts; waiting for a slow cool never stops a firing."}),
     ("Safety", "software_error_alert", "bool", "Alert on software errors",
         {"help": "An unexpected error in the control loop sends an alert. The firing carries on."}),
     ("Safety", "watchdog_enabled", "bool", "Restart the controller if it freezes",
@@ -363,6 +367,7 @@ def defaults_from_config(cfg=config):
         "stall_rise": delta("stall_rise", 3.0),
         "tc_dropout_detect": bool(g("tc_dropout_detect", True)),
         "behind_schedule_minutes": int(g("behind_schedule_minutes", 60)),
+        "behind_schedule_stop_hours": float(g("behind_schedule_stop_hours", 3)),
         "software_error_alert": bool(g("software_error_alert", True)),
         "watchdog_enabled": bool(g("watchdog_enabled", True)),
         "gpio_contactor": _pin_number(g("gpio_contactor", None), -1),
