@@ -461,7 +461,9 @@ def test_max6675_limit_blocks_and_warns(sim, monkeypatch):
     monkeypatch.setitem(settings._values, "emergency_shutoff_temp", 1288.0)
     assert limits.block_reason(1100) and not limits.block_reason(1000)
     w = limits.warnings(990)
-    assert [x["level"] for x in w] == ["warning"] and "MAX6675" in w[0]["text"]
+    assert w[0]["level"] == "warning" and "MAX6675" in w[0]["text"]
+    # the 1288C shutoff is above what a MAX6675 can read, so it is flagged too
+    assert any("never trip" in x["text"] for x in w)
     sim.store.save({"name": "cone6", "temp_units": "c", "data": [[0, 20], [36000, 1222]]})
     with pytest.raises(ValueError):
         sim.run_profile(sim.store.get_profile("cone6"))
