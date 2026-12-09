@@ -296,7 +296,9 @@ class Oven(threading.Thread):
             if self.state == "TUNING":
                 raise RuntimeError("autotune is running, stop it first")
             if self.state in ("RUNNING", "PAUSED"):
-                self.record_run("replaced by a new run")
+                # a second Start (another browser tab, a double click, a script)
+                # must not silently restart the schedule of a hot kiln
+                raise RuntimeError("a firing is already %s, stop it first" % self.state.lower())
             reason = limits.block_reason(profile.peak())
             if reason:
                 raise ValueError(reason)
