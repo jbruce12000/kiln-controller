@@ -875,7 +875,9 @@ class Oven(threading.Thread):
             return
         log.info("starting scheduled run of %s" % profile.name)
         try:
-            self.run_profile(profile, startat=s.get("startat", 0))
+            # no seek: with nobody watching, a still-warm kiln must not skip the
+            # slow start (candling) of the schedule
+            self.run_profile(profile, startat=s.get("startat", 0), allow_seek=False)
         except ValueError as e:
             self.last_error = "Scheduled firing %s not started: %s" % (profile.name, e)
             notifier.send("Scheduled firing not started", self.last_error, urgent=True, key="sched-blocked")
