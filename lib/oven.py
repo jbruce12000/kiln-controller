@@ -71,6 +71,7 @@ class Output(object):
             return o
 
         self.active = False
+        self.shut = False   # set by shutdown(): the outputs stay off for good
         self.off = bool(settings.gpio_heat_invert)
         self.on = not self.off
         self.heater = out(settings.gpio_heat, self.off)
@@ -83,6 +84,8 @@ class Output(object):
             log.info("safety contactor on BCM %d" % settings.gpio_contactor)
 
     def close_contactor(self):
+        if self.shut:
+            return
         if self.contactor is not None and not self.contactor_closed:
             self.heater.value = self.off
             self.contactor.value = not self.c_off
@@ -97,6 +100,9 @@ class Output(object):
             self.contactor_closed = False
 
     def heater_on(self):
+        if self.shut:
+            self.heater.value = self.off
+            return
         self.close_contactor()
         self.heater.value = self.on
 
@@ -114,6 +120,46 @@ class Output(object):
 
     def force_off(self):
         self.heater.value = self.off
+
+    def shutdown(self):
+        '''The controller is exiting: drive the relay and the contactor off and
+        latch them, so a control loop still running cannot switch them back on.
+        Lock-free and never raises, so it is safe from a signal handler,
+        atexit or another thread, and calling it twice is harmless.'''
+        self.shut = True
+        try:
+            self.heater.value = self.off
+        except Exception:
+            pass
+        try:
+            if self.contactor is not None:
+                self.contactor.value = self.c_off
+                self.contactor_closed = False
+        except Exception:
+            pass
+
+
+def install_exit_hooks(oven, register=None, set_signal=None):
+    '''Make sure the elements are off whenever the controller process exits:
+    a normal exit or an unhandled exception (atexit), and systemctl stop or
+    Ctrl-C (SIGTERM, SIGINT; then exit with status 0). Nothing can help with
+    SIGKILL, a hang or a power cut; the safety contactor and the restart
+    logic cover those.'''
+    import atexit
+    import signal
+    import sys
+    register = register or atexit.register
+    set_signal = set_signal or signal.signal
+
+    def on_signal(signum, frame):
+        oven.shutdown()
+        log.warning("signal %d: elements off, exiting" % signum)
+        sys.exit(0)
+
+    register(oven.shutdown)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        set_signal(sig, on_signal)
+    return on_signal
 
 
 class Board(object):
@@ -300,6 +346,11 @@ class Oven(threading.Thread):
 
     def output_off(self):
         '''subclasses force the relay off'''
+        self.output_level = 0.0
+
+    def shutdown(self):
+        '''the process is exiting: outputs off for good (see install_exit_hooks).
+        The firing state is left alone, so a reboot can still resume it.'''
         self.output_level = 0.0
 
     def get_start_time(self):
@@ -1251,6 +1302,11 @@ class RealOven(Oven):
         if hasattr(self, "output"):
             self.output.force_off()
             self.output.open_contactor()
+
+    def shutdown(self):
+        self.output_level = 0.0
+        if hasattr(self, "output"):
+            self.output.shutdown()
 
     def apply_output(self, fraction):
         fraction = min(max(fraction, 0.0), 1.0)
