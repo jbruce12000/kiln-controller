@@ -71,6 +71,7 @@ class Output(object):
             return o
 
         self.active = False
+        self.shut = False   # set by shutdown(): the outputs stay off for good
         self.off = bool(settings.gpio_heat_invert)
         self.on = not self.off
         self.heater = out(settings.gpio_heat, self.off)
@@ -83,6 +84,8 @@ class Output(object):
             log.info("safety contactor on BCM %d" % settings.gpio_contactor)
 
     def close_contactor(self):
+        if self.shut:
+            return
         if self.contactor is not None and not self.contactor_closed:
             self.heater.value = self.off
             self.contactor.value = not self.c_off
@@ -97,6 +100,9 @@ class Output(object):
             self.contactor_closed = False
 
     def heater_on(self):
+        if self.shut:
+            self.heater.value = self.off
+            return
         self.close_contactor()
         self.heater.value = self.on
 
@@ -114,6 +120,46 @@ class Output(object):
 
     def force_off(self):
         self.heater.value = self.off
+
+    def shutdown(self):
+        '''The controller is exiting: drive the relay and the contactor off and
+        latch them, so a control loop still running cannot switch them back on.
+        Lock-free and never raises, so it is safe from a signal handler,
+        atexit or another thread, and calling it twice is harmless.'''
+        self.shut = True
+        try:
+            self.heater.value = self.off
+        except Exception:
+            pass
+        try:
+            if self.contactor is not None:
+                self.contactor.value = self.c_off
+                self.contactor_closed = False
+        except Exception:
+            pass
+
+
+def install_exit_hooks(oven, register=None, set_signal=None):
+    '''Make sure the elements are off whenever the controller process exits:
+    a normal exit or an unhandled exception (atexit), and systemctl stop or
+    Ctrl-C (SIGTERM, SIGINT; then exit with status 0). Nothing can help with
+    SIGKILL, a hang or a power cut; the safety contactor and the restart
+    logic cover those.'''
+    import atexit
+    import signal
+    import sys
+    register = register or atexit.register
+    set_signal = set_signal or signal.signal
+
+    def on_signal(signum, frame):
+        oven.shutdown()
+        log.warning("signal %d: elements off, exiting" % signum)
+        sys.exit(0)
+
+    register(oven.shutdown)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        set_signal(sig, on_signal)
+    return on_signal
 
 
 class Board(object):
@@ -202,11 +248,16 @@ class Oven(threading.Thread):
 
     # ------------------------------------------------------------------
     # time helpers (overridden by the simulator)
+    # All firing timing (schedule runtime, PID, safety windows, heat rate) runs
+    # on the monotonic clock: a daylight saving change or an NTP step (a Pi
+    # without a real-time clock jumps hours when it syncs) must not repeat,
+    # skip or freeze part of a firing. Wall time (time.time()) is only used
+    # for timestamps people read and for scheduled starts.
     def clock(self):
-        return time.time()
+        return time.monotonic()
 
     def pid_now(self):
-        return datetime.datetime.now()
+        return time.monotonic()
 
     def current_temp(self):
         '''median sensor temperature + calibration offset (C), or None'''
@@ -245,7 +296,9 @@ class Oven(threading.Thread):
             if self.state == "TUNING":
                 raise RuntimeError("autotune is running, stop it first")
             if self.state in ("RUNNING", "PAUSED"):
-                self.record_run("replaced by a new run")
+                # a second Start (another browser tab, a double click, a script)
+                # must not silently restart the schedule of a hot kiln
+                raise RuntimeError("a firing is already %s, stop it first" % self.state.lower())
             reason = limits.block_reason(profile.peak())
             if reason:
                 raise ValueError(reason)
@@ -302,8 +355,14 @@ class Oven(threading.Thread):
         '''subclasses force the relay off'''
         self.output_level = 0.0
 
+    def shutdown(self):
+        '''the process is exiting: outputs off for good (see install_exit_hooks).
+        The firing state is left alone, so a reboot can still resume it.'''
+        self.output_level = 0.0
+
     def get_start_time(self):
-        return datetime.datetime.now() - datetime.timedelta(milliseconds=self.runtime * 1000)
+        '''monotonic time the schedule would have started at, given runtime'''
+        return time.monotonic() - self.runtime
 
     def kiln_must_catch_up(self):
         '''shift the whole schedule forward in time by one time_step
@@ -330,10 +389,7 @@ class Oven(threading.Thread):
             self.catching_up = False
 
     def update_runtime(self):
-        runtime_delta = datetime.datetime.now() - self.start_time
-        if runtime_delta.total_seconds() < 0:
-            runtime_delta = datetime.timedelta(0)
-        self.runtime = runtime_delta.total_seconds()
+        self.runtime = max(0.0, time.monotonic() - self.start_time)
 
     def update_target_temp(self):
         self.target = self.profile.get_target_temperature(self.runtime)
@@ -1226,17 +1282,16 @@ class SimulatedOven(Oven):
         return self.sim_time
 
     def pid_now(self):
-        return datetime.datetime.fromtimestamp(self.sim_time)
+        return self.sim_time
 
-    # runtime is in sped up time, start_time is actual time of day
+    # runtime is in sped up time, start_time is real time (unchanged from the
+    # datetime version: the simulator's timing is tuned to it, and no
+    # elements are switched, so clock steps do not matter here)
     def get_start_time(self):
-        return datetime.datetime.now() - datetime.timedelta(milliseconds=self.runtime * 1000 / self.speedup_factor)
+        return time.time() - self.runtime / self.speedup_factor
 
     def update_runtime(self):
-        runtime_delta = datetime.datetime.now() - self.start_time
-        if runtime_delta.total_seconds() < 0:
-            runtime_delta = datetime.timedelta(0)
-        self.runtime = runtime_delta.total_seconds() * self.speedup_factor
+        self.runtime = max(0.0, time.time() - self.start_time) * self.speedup_factor
 
     def heating_energy(self, pid):
         # using pid here simulates the element being on for
@@ -1316,6 +1371,11 @@ class RealOven(Oven):
             self.output.force_off()
             self.output.open_contactor()
 
+    def shutdown(self):
+        self.output_level = 0.0
+        if hasattr(self, "output"):
+            self.output.shutdown()
+
     def apply_output(self, fraction):
         fraction = min(max(fraction, 0.0), 1.0)
         heat_on = float(self.time_step * fraction)
@@ -1379,7 +1439,7 @@ class PID():
         self.ki = ki
         self.kp = kp
         self.kd = kd
-        self.lastNow = datetime.datetime.now()
+        self.lastNow = None   # seconds from a steady clock (or a datetime)
         self.iterm = 0
         self.lastErr = 0
         self.lastInput = None
@@ -1389,7 +1449,12 @@ class PID():
     # 100 at the end, outside config.pid_control_window it is plain
     # on/off control.
     def compute(self, setpoint, ispoint, now):
-        timeDelta = (now - self.lastNow).total_seconds()
+        if self.lastNow is None:
+            timeDelta = 0.0
+        else:
+            timeDelta = now - self.lastNow
+            if isinstance(timeDelta, datetime.timedelta):
+                timeDelta = timeDelta.total_seconds()
 
         window_size = 100
 
@@ -1433,7 +1498,7 @@ class PID():
             output = 0
 
         self.pidstats = {
-            'time': time.mktime(now.timetuple()),
+            'time': time.time(),   # wall time, for logs and the UI
             'timeDelta': timeDelta,
             'setpoint': setpoint,
             'ispoint': ispoint,
