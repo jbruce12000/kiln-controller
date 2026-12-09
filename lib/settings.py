@@ -36,6 +36,21 @@ CT_CHANNELS = [["diff_0_1", "A0 - A1 (differential, recommended)"], ["diff_2_3",
 ACTION_OPTIONS = [["notify", "Alert only, keep firing"], ["stop", "Alert and stop the firing"]]
 # the MAX6675 cannot read above 1023.75C
 MAX6675_MAX_C = 1023.0
+# the highest temperature each thermocouple type is specified for, and the
+# boards that read less than their thermocouple can
+TC_MAX_C = {"B": 1820.0, "E": 1000.0, "J": 1200.0, "K": 1372.0, "N": 1300.0, "R": 1768.0, "S": 1768.0, "T": 400.0}
+BOARD_MAX_C = {"max6675": MAX6675_MAX_C, "max31855": 1350.0, "max31865": 850.0}
+
+
+def sensor_max_c(board, tc):
+    '''highest temperature the sensor can report: an emergency shutoff above it
+    can never trip'''
+    if board in ("max31855", "max6675"):
+        tc = "K"   # these chips only linearize K
+    m = 850.0 if board == "max31865" else TC_MAX_C.get(str(tc).upper(), TC_MAX_C["K"])
+    return min(m, BOARD_MAX_C.get(board, m))
+
+
 # warn when a schedule comes this close to a limit
 LIMIT_MARGIN_C = 50.0
 CT_RANGES = [[4.096, "+/-4.096 V"], [2.048, "+/-2.048 V (for 1 V CTs)"], [1.024, "+/-1.024 V"], [0.512, "+/-0.512 V"]]
@@ -122,6 +137,10 @@ SCHEMA = [
         {"help": "No trustworthy reading: elements held off and the schedule waits, alert after 30 seconds, "
                  "stop the firing if readings are still missing after the wait above."}),
     ("Safety", "behind_schedule_minutes", "int", "Alert when behind schedule for (minutes)", {"min": 5, "max": 600}),
+    ("Safety", "behind_schedule_stop_hours", "float", "Stop when too cold to keep up for (hours, 0 = never)",
+        {"min": 0, "max": 48,
+         "help": "A kiln that cannot heat fast enough (a dead element) would otherwise wait for itself forever. "
+                 "Only waiting to heat counts; waiting for a slow cool never stops a firing."}),
     ("Safety", "software_error_alert", "bool", "Alert on software errors",
         {"help": "An unexpected error in the control loop sends an alert. The firing carries on."}),
     ("Safety", "watchdog_enabled", "bool", "Restart the controller if it freezes",
@@ -348,6 +367,7 @@ def defaults_from_config(cfg=config):
         "stall_rise": delta("stall_rise", 3.0),
         "tc_dropout_detect": bool(g("tc_dropout_detect", True)),
         "behind_schedule_minutes": int(g("behind_schedule_minutes", 60)),
+        "behind_schedule_stop_hours": float(g("behind_schedule_stop_hours", 3)),
         "software_error_alert": bool(g("software_error_alert", True)),
         "watchdog_enabled": bool(g("watchdog_enabled", True)),
         "gpio_contactor": _pin_number(g("gpio_contactor", None), -1),
@@ -526,6 +546,22 @@ class Settings(object):
                 v = delta_from_display(v, scale)
             # range checks in display units were done in coerce
             new[key] = v
+
+        # an emergency shutoff above what the sensor can read can never trip
+        # (usually a Fahrenheit number typed into a Celsius setting)
+        sensor_keys = ("emergency_shutoff_temp", "sensor_board", "thermocouple_type")
+        if any(k in new for k in sensor_keys):
+            board = new.get("sensor_board", self._values.get("sensor_board"))
+            tc = new.get("thermocouple_type", self._values.get("thermocouple_type", "K"))
+            shutoff = new.get("emergency_shutoff_temp", self._values.get("emergency_shutoff_temp"))
+            top = sensor_max_c(board, tc)
+            if shutoff is not None and shutoff > top:
+                errors["emergency_shutoff_temp"] = (
+                    "Emergency shutoff temperature: %d°%s is above the most this sensor can read "
+                    "(%d°%s), so it could never trip. Set it lower." % (
+                        round(to_display(shutoff, scale)), scale.upper(), round(to_display(top, scale)), scale.upper()))
+                for k in sensor_keys:
+                    new.pop(k, None)
 
         if "pid_ki" in new and new["pid_ki"] <= 0:
             errors["pid_ki"] = "Ki must be greater than 0"

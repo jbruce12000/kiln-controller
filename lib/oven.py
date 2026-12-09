@@ -239,6 +239,7 @@ class Oven(threading.Thread):
         self.catching_up = False
         self.catchup_since = None
         self.behind_notified = False
+        self.cold_since = None
         self.prefire_pending = False
         self.ct_ignored = False      # "ignore the current sensor" for this firing
         self.power_wait = None       # pre-fire check failed: waiting for the user
@@ -553,8 +554,11 @@ class Oven(threading.Thread):
     def check_behind_schedule(self):
         if not self.catching_up:
             self.catchup_since = None
+            self.cold_since = None
             return
         now = self.clock()
+        if self.stop_if_too_cold_too_long(now):
+            return
         if self.catchup_since is None:
             self.catchup_since = now
         elif not self.behind_notified and now - self.catchup_since > settings.behind_schedule_minutes * 60:
@@ -566,7 +570,39 @@ class Oven(threading.Thread):
                               self.profile.name if self.profile else "The firing",
                               (now - self.catchup_since) / 60,
                               round(to_display(self.current_temp() or 0, scale)), scale.upper(),
-                              round(to_display(self.target, scale))), key="behind")
+                              round(to_display(self.target, scale))) + self.behind_stop_note(), key="behind")
+
+    def behind_stop_note(self):
+        hours = settings.behind_schedule_stop_hours
+        if not hours:
+            return ""
+        return " If it is still too cold after %g hours the firing will be stopped." % hours
+
+    def stop_if_too_cold_too_long(self, now):
+        '''a kiln that cannot reach the schedule (a dead element, a ramp it cannot
+        do) would otherwise crawl along near the target forever. Only waiting
+        for the kiln to heat counts: waiting for it to cool (a slow-cool
+        segment in a well insulated kiln) is normal and never stops a firing.
+        returns True if the firing was stopped'''
+        temp = self.current_temp()
+        hours = settings.behind_schedule_stop_hours
+        if not hours or temp is None or temp >= self.target:
+            self.cold_since = None
+            return False
+        if self.cold_since is None:
+            self.cold_since = now
+            return False
+        if now - self.cold_since < hours * 3600:
+            return False
+        scale = settings.temp_scale
+        reason = ("stopped: the kiln has been too cold to keep up with the schedule for %g hours "
+                  "(at %d°%s, target %d). Check the elements and relay." % (
+                      hours, round(to_display(temp, scale)), scale.upper(), round(to_display(self.target, scale))))
+        notifier.send("Firing stopped: kiln cannot keep up",
+                      "%s %s" % (self.profile.name if self.profile else "The firing", reason), urgent=True, key="behind-stop")
+        self.abort_run(reason)
+        self.last_error = reason
+        return True
 
     # ------------------------------------------------------------------
     # current sensor (CT)

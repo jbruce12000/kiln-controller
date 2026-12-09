@@ -6,7 +6,7 @@
   can not be controlled and is refused; one that comes close is warned
   about
 '''
-from settings import settings, MAX6675_MAX_C, LIMIT_MARGIN_C
+from settings import settings, MAX6675_MAX_C, LIMIT_MARGIN_C, sensor_max_c
 from units import to_display, delta_to_display
 
 
@@ -44,6 +44,11 @@ def warnings(peak_c):
                     "This schedule goes to %s, within %s of the most the MAX6675 sensor can read (%s)." % (
                         _fmt(peak_c), _fmt_delta(LIMIT_MARGIN_C), _fmt(MAX6675_MAX_C))})
     emergency = settings.emergency_shutoff_temp
+    top = sensor_max_c(settings.sensor_board, settings.thermocouple_type)
+    if emergency > top:
+        out.append({"level": "danger", "text":
+                    "The emergency shutoff (%s) is above the most the temperature sensor can read (%s), "
+                    "so it can never trip. Lower it in Settings -> Firing." % (_fmt(emergency), _fmt(top))})
     if peak_c >= emergency:
         out.append({"level": "danger", "text":
                     "This schedule goes to %s, at or above the emergency shutoff temperature (%s). "
