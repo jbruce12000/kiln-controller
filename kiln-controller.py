@@ -40,7 +40,7 @@ from units import (to_display, state_to_display, convert_profile_data,
                    from_display, delta_from_display, pidstats_to_display)
 from profiles import ProfileStore, ProfileError, Profile
 from history import RunHistory
-from oven import SimulatedOven, RealOven
+from oven import SimulatedOven, RealOven, install_exit_hooks
 from ovenWatcher import OvenWatcher
 from notify import notifier
 from updater import Updater, UpdateError
@@ -239,7 +239,7 @@ def start_run(name, startat=0):
 def restart_process():
     '''exit so systemd (Restart=always) starts us again with new settings'''
     log.warning("restart requested from web UI")
-    oven.output_off()
+    oven.shutdown()   # off and latched: os._exit skips atexit
     os._exit(0)
 
 
@@ -805,6 +805,8 @@ def start_systemd_notify():
 def main():
     ip = "0.0.0.0"
     port = config.listening_port
+    # elements off on any exit: systemctl stop, Ctrl-C, an unhandled error
+    install_exit_hooks(oven)
     oven.start()
     ovenWatcher.start()
     log.info("listening on %s:%d" % (ip, port))
@@ -813,7 +815,10 @@ def main():
     if settings.public_status:
         gevent.spawn(run_public_status)
     start_systemd_notify()
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        oven.shutdown()
 
 
 if __name__ == "__main__":
