@@ -26,19 +26,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install "bottle>=0.13" gevent requests pytest pyflakes
+        run: pip install -r requirements-ci.txt
       - name: Lint
         run: python -m pyflakes kiln-controller.py lib tools kiln-logger.py kiln-tuner.py
       - name: Tests (simulator)
         run: python -m pytest -q
       - name: Server smoke test
         run: |
-          timeout 20 python kiln-controller.py &
-          sleep 6
-          curl -sf http://localhost:8081/api/state
+          timeout 30 python kiln-controller.py &
+          # Wait for the server to answer (up to 20 s) instead of a fixed sleep.
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://localhost:8081/api/state
           curl -sf http://localhost:8081/api/profiles > /dev/null
           curl -sf http://localhost:8081/picoreflow/index.html > /dev/null
           timeout 4 curl -sN http://localhost:8081/api/events | head -c 200 || true

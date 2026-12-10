@@ -1,0 +1,7 @@
+# What CI installs, pinned so a new release can't turn CI red on its own;
+# Renovate moves these. The Pi installs requirements.txt instead.
+bottle==0.13.5
+gevent==26.9.0
+requests==2.34.2
+pytest==9.2.0
+pyflakes==4.1.0
