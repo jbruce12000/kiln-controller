@@ -357,7 +357,11 @@ class Tuner:
         """raise ValueError if the tune must end for safety. the oven's
         own emergency checks do not run while it is TUNING, so the
         sensor, temperature and time limits are checked here after every
-        reading, in both phases. temp is celsius."""
+        reading, in both phases. temp is celsius.
+
+        unlike the oven, the tuner ignores the ignore_* settings: a tune
+        needs valid readings and a working thermocouple to produce usable
+        PID values, so it always stops rather than fire blind."""
         if self.oven.board.temp_sensor.status.over_error_limit():
             raise ValueError("too many thermocouple errors, tune aborted")
 
@@ -370,6 +374,19 @@ class Tuner:
         max_minutes = getattr(config, "tuner_max_minutes", DEFAULT_MAX_MINUTES)
         if time.time() - self.start_time > max_minutes * 60:
             raise ValueError("tuner time limit of %s minutes exceeded" % max_minutes)
+
+        # a sensor thread that died, or one whose reads never succeed,
+        # leaves temperature() returning its last (or zero) value with no
+        # errors counted. heating at full power on that blind reading is
+        # the thermal-runaway risk this check exists to stop. getattr: an
+        # older config.py without the setting must stay protected.
+        stale_limit = getattr(config, "emergency_stale_reading_seconds", 30)
+        stale_for = self.oven.board.temp_sensor.seconds_since_good_read()
+        if stale_limit and stale_for > stale_limit:
+            raise ValueError(
+                "temperature reading stale for %d seconds during autotune, aborting"
+                % round(stale_for)
+            )
 
     def _calculate(self):
         """Parse recorded data and compute Ziegler-Nichols PID values."""

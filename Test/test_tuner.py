@@ -165,9 +165,14 @@ class LoopOven:
         self.on_cycle = None  # callback(oven, n_cycles) run on each duty cycle
         self.cycles = 0
         self.over_errors = False
+        self.stale_for = 0
         self.output = types.SimpleNamespace(heat=self._heat, cool=self._cool)
         status = types.SimpleNamespace(over_error_limit=lambda: self.over_errors)
-        sensor = types.SimpleNamespace(temperature=lambda: self.temp_c, status=status)
+        sensor = types.SimpleNamespace(
+            temperature=lambda: self.temp_c,
+            status=status,
+            seconds_since_good_read=lambda: self.stale_for,
+        )
         self.board = types.SimpleNamespace(temp_sensor=sensor)
 
     def _cycle(self, on):
@@ -308,6 +313,90 @@ def test_thermocouple_error_limit_aborts_cooling_too(loop):
 
     assert tuner.state == Tuner.ERROR
     assert "thermocouple" in tuner.error
+
+
+def test_stale_reading_aborts_the_tune(loop, monkeypatch):
+    """a sensor that stops producing readings leaves temperature()
+    frozen at its last value with no errors counted; the loop used to
+    keep the elements on at full power regardless"""
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30, raising=False)
+    tuner, oven = loop
+
+    def go_stale(o, n):
+        if n == 2:
+            o.stale_for = 31
+
+    oven.on_cycle = go_stale
+
+    tuner.start(to_c(1000))
+
+    assert tuner.state == Tuner.ERROR
+    assert "stale" in tuner.error
+    assert oven.cycles == 2
+    assert_relay_off(oven)
+    assert oven.state == "IDLE"
+
+
+def test_stale_reading_aborts_cooling_too(loop, monkeypatch):
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30, raising=False)
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+
+    def go_stale(o, n):
+        if "off" in o.relay:
+            o.stale_for = 31
+
+    oven.on_cycle = go_stale
+
+    tuner.start(to_c(310))
+
+    assert tuner.state == Tuner.ERROR
+    assert "stale" in tuner.error
+
+
+def test_stale_reading_uses_a_default_limit(loop, monkeypatch):
+    """a config.py written before the setting existed still gets a cap"""
+    monkeypatch.delattr(config, "emergency_stale_reading_seconds", raising=False)
+    tuner, oven = loop
+    oven.stale_for = 31
+
+    tuner.start(to_c(1000))
+
+    assert tuner.state == Tuner.ERROR
+    assert "stale" in tuner.error
+
+
+def test_fresh_reading_keeps_tuning(loop, monkeypatch):
+    """a reading exactly at the stale limit is still fresh enough: the
+    check must not end a healthy tune"""
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 30, raising=False)
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+    oven.stale_for = 30
+    tuner.state = Tuner.HEATING
+    oven.state = "TUNING"
+    tuner.start_time = tuner_module.time.time()
+
+    tuner._record(to_c(320))
+
+    assert not tuner._stop_requested
+    assert tuner.error is None
+
+
+def test_zero_stale_limit_disables_the_check(loop, monkeypatch):
+    """config documents 0 as "disabled", so the tuner must honor it"""
+    monkeypatch.setattr(config, "emergency_stale_reading_seconds", 0, raising=False)
+    tuner, oven = loop
+    oven.temp_c = to_c(300)
+    oven.stale_for = 3600
+    tuner.state = Tuner.HEATING
+    oven.state = "TUNING"
+    tuner.start_time = tuner_module.time.time()
+
+    tuner._record(to_c(320))
+
+    assert not tuner._stop_requested
+    assert tuner.error is None
 
 
 def test_wall_clock_limit_aborts_the_tune(loop, monkeypatch):
