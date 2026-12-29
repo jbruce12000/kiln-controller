@@ -351,7 +351,8 @@ function sgGenerateSchedule(cone, firingType, thicknessIn, includeCooldown) {
         for (var i = 0; i < SG_CONES.length; i++) {
             var opt = document.createElement('option');
             opt.value = SG_CONES[i];
-            opt.textContent = 'Cone ' + SG_CONES[i];
+            var peak = SG_CONE_PEAKS_C[SG_CONES[i]];
+            opt.textContent = 'Cone ' + SG_CONES[i] + ' (' + peak + '°C / ' + Math.round(sgCToF(peak)) + '°F)';
             if (SG_CONES[i] === '6') { opt.selected = true; }
             coneSel.appendChild(opt);
         }
