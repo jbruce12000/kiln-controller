@@ -766,6 +766,18 @@ function slopeIcon(slope) {
     return "bi-arrow-right-circle";
 }
 
+// set the slope (degrees/second, always positive) leading up to a point by
+// moving that point and all later ones in time. returns the new points, or
+// null if the slope cannot be applied: first point, a hold, or not above 0.
+function setSlope(data, row, slope)
+{
+    if (row < 1 || !(slope > 0) || !isFinite(slope)) { return null; }
+    var rise = Math.abs(data[row][1] - data[row-1][1]);
+    if (!rise) { return null; }
+    var shift = data[row-1][0] + Math.max(1, Math.round(rise / slope)) - data[row][0];
+    return data.map(function(p, i) { return i < row ? p : [p[0] + shift, p[1]]; });
+}
+
 function updateProfileTable()
 {
     var dps = 0;
@@ -785,7 +797,7 @@ function updateProfileTable()
         html += '<tr><td><h4>' + (i+1) + '</h4></td>';
         html += '<td><input type="text" class="form-control point-input" id="profiletable-0-'+i+'" value="'+ timeProfileFormatter(graph.profile.data[i][0],true) + '" /></td>';
         html += '<td><input type="text" class="form-control point-input" id="profiletable-1-'+i+'" value="'+ graph.profile.data[i][1] + '" /></td>';
-        html += '<td><div class="input-group"><span class="bi ' + slopeIcon(slope) + ' input-group-text ds-trend" style="background: '+color+'"></span><input type="text" class="form-control ds-input ds-slope" readonly value="' + formatDPS(dps) + '" /></div></td>';
+        html += '<td><div class="input-group"><span class="bi ' + slopeIcon(slope) + ' input-group-text ds-trend" style="background: '+color+'"></span><input type="text" class="form-control ds-input ds-slope" id="profiletable-slope-'+i+'"' + (dps ? '' : ' readonly') + ' value="' + formatDPS(dps) + '" /></div></td>';
         html += '<td><div class="btn-group btn-group-sm">';
         html += '<button type="button" class="btn btn-outline-secondary" onclick="newPointAt(' + i + ')" title="Add point after"><i class="bi bi-plus"></i></button>';
         html += '<button type="button" class="btn btn-outline-danger" onclick="delPointAt(' + i + ')" title="Delete point"><i class="bi bi-dash-lg"></i></button>';
@@ -2577,7 +2589,13 @@ function init()
         var col = parseInt(fields[1]);
         var row = parseInt(fields[2]);
 
-        if (graph.profile.data.length > 0) {
+        if (fields[1] == 'slope') {
+            var secs = {s: 1, m: 60, h: 3600}[time_scale_slope];
+            graph.profile.data = setSlope(graph.profile.data, row, parseFloat(t.value) / secs) || graph.profile.data;
+            syncChartData();
+            updateAxis();
+        }
+        else if (graph.profile.data.length > 0) {
             if (col == 0) {
                 graph.profile.data[row][col] = timeProfileFormatter(value,false);
             }
