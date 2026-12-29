@@ -79,7 +79,8 @@ Click **New Schedule** or **Edit** on an existing profile to open the editor.
 
 - Enter a **name** and optional **description**.
 - Add, remove, or reorder points in the table. Each point has a time and a
-  temperature. The slope between points is shown automatically.
+  temperature. The slope between points is shown automatically. Enter a slope
+  to set the time instead; later points move along with it.
 - You can also **drag points directly on the chart** to adjust them.
 - Click **Save** when done. The controller validates that times increase
   monotonically before saving.
